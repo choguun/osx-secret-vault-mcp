@@ -14,26 +14,68 @@ public enum SidebarSection: Hashable, Sendable {
 public struct RevealedSecretState: Sendable {
     public let poolID: PoolID
     public let keyID: KeyID
+    public let label: String
     public let fingerprint: KeyFingerprint?
+    public let poolUpdatedAt: Date
     public let expiresAt: Date
     private let secret: SecretMaterial
 
     public init(
         poolID: PoolID,
         keyID: KeyID,
+        label: String,
         fingerprint: KeyFingerprint?,
+        poolUpdatedAt: Date,
         secret: SecretMaterial,
         expiresAt: Date
     ) {
         self.poolID = poolID
         self.keyID = keyID
+        self.label = label
         self.fingerprint = fingerprint
+        self.poolUpdatedAt = poolUpdatedAt
         self.secret = secret
         self.expiresAt = expiresAt
     }
 
     public var exposedValue: String {
         secret.exposeUTF8()
+    }
+}
+
+private final class ObserverBag: @unchecked Sendable {
+    private let center: NotificationCenter
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    init(center: NotificationCenter) {
+        self.center = center
+    }
+
+    var isEmpty: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return tokens.isEmpty
+    }
+
+    func add(_ token: NSObjectProtocol) {
+        lock.lock()
+        tokens.append(token)
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        let current = tokens
+        tokens.removeAll()
+        lock.unlock()
+        for token in current {
+            center.removeObserver(token)
+        }
+    }
+
+    deinit {
+        removeAll()
     }
 }
 
@@ -46,12 +88,15 @@ public final class VaultAppModel {
     public private(set) var snapshot: VaultSnapshot
     public private(set) var mcpStatus: MCPServerStatus
     public private(set) var auditEvents: [AuditEvent] = []
-    public private(set) var isBusy = false
     public private(set) var bannerError: String?
     public private(set) var statusMessage: String?
     public private(set) var revealedSecret: RevealedSecretState?
     public private(set) var displayNow: Date
     public private(set) var isCooldownTickerRunning = false
+
+    public var isBusy: Bool {
+        busyCount > 0
+    }
 
     public var selectedSection: SidebarSection?
     public var auditPoolFilter: PoolID?
@@ -66,7 +111,14 @@ public final class VaultAppModel {
     private let mcpHost: MCPServerHost?
     private let cooldownTickInterval: Duration
     private let notificationCenter: NotificationCenter
+    private let observerBag: ObserverBag
     private let clock: @Sendable () -> Date
+
+    private var busyCount = 0
+    private var revealGeneration: UInt64 = 0
+    private var cooldownTickerGeneration: UInt64 = 0
+    private var isAppActiveForReveal = true
+    private weak var observedMainWindow: NSWindow?
 
     private var vaultUpdatesTask: Task<Void, Never>?
     private var mcpStatusTask: Task<Void, Never>?
@@ -74,7 +126,6 @@ public final class VaultAppModel {
     private var revealExpiryTask: Task<Void, Never>?
     private var statusMessageTask: Task<Void, Never>?
     private var auditRefreshTask: Task<Void, Never>?
-    private var resignActiveObserver: NSObjectProtocol?
 
     public init(
         vault: Vault,
@@ -94,40 +145,37 @@ public final class VaultAppModel {
         self.revealTTLSeconds = max(0.05, revealTTLSeconds)
         self.cooldownTickInterval = cooldownTickInterval
         self.notificationCenter = notificationCenter
+        self.observerBag = ObserverBag(center: notificationCenter)
         self.clock = clock
         self.displayNow = now
         self.snapshot = VaultSnapshot.empty(at: now)
         self.mcpStatus = MCPServerStatus(state: .stopped)
 
-        self.resignActiveObserver = notificationCenter.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.hideRevealedSecret()
-            }
-        }
+        registerNotificationObserversIfNeeded()
+    }
+
+    public func attachMainWindow(_ window: NSWindow) {
+        observedMainWindow = window
     }
 
     public func startObserving() {
+        registerNotificationObserversIfNeeded()
         guard vaultUpdatesTask == nil else { return }
 
+        let vault = self.vault
         vaultUpdatesTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            let stream = await self.vault.updates()
+            let stream = await vault.updates()
             for await nextSnapshot in stream {
-                if Task.isCancelled { break }
+                guard let self, !Task.isCancelled else { break }
                 self.applySnapshot(nextSnapshot)
             }
         }
 
         if let mcpHost {
             mcpStatusTask = Task { @MainActor [weak self] in
-                guard let self else { return }
                 let stream = await mcpHost.statusUpdates()
                 for await status in stream {
-                    if Task.isCancelled { break }
+                    guard let self, !Task.isCancelled else { break }
                     self.mcpStatus = status
                 }
             }
@@ -139,20 +187,66 @@ public final class VaultAppModel {
         vaultUpdatesTask = nil
         mcpStatusTask?.cancel()
         mcpStatusTask = nil
+        cooldownTickerGeneration &+= 1
         cooldownTickerTask?.cancel()
         cooldownTickerTask = nil
         isCooldownTickerRunning = false
-        revealExpiryTask?.cancel()
-        revealExpiryTask = nil
-        revealedSecret = nil
+        hideRevealedSecret()
         statusMessageTask?.cancel()
         statusMessageTask = nil
         auditRefreshTask?.cancel()
         auditRefreshTask = nil
-        if let token = resignActiveObserver {
-            notificationCenter.removeObserver(token)
-            resignActiveObserver = nil
+        observerBag.removeAll()
+    }
+
+    private func registerNotificationObserversIfNeeded() {
+        guard observerBag.isEmpty else { return }
+
+        let resignToken = notificationCenter.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isAppActiveForReveal = false
+                self?.hideRevealedSecret()
+            }
         }
+        observerBag.add(resignToken)
+
+        let becomeActiveToken = notificationCenter.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isAppActiveForReveal = true
+            }
+        }
+        observerBag.add(becomeActiveToken)
+
+        let windowCloseToken = notificationCenter.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let closedWindow = notification.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self, let closedWindow else { return }
+                if closedWindow === self.observedMainWindow
+                    || (self.observedMainWindow == nil && Self.isMainVaultWindow(closedWindow)) {
+                    self.hideRevealedSecret()
+                }
+            }
+        }
+        observerBag.add(windowCloseToken)
+    }
+
+    private static func isMainVaultWindow(_ window: NSWindow) -> Bool {
+        guard !(window is NSPanel) else { return false }
+        let className = String(describing: type(of: window))
+        guard !className.contains("StatusBar"), !className.contains("Popover") else { return false }
+        return window.title == "Secret Vault"
     }
 
     public var selectedPool: SecretPool? {
@@ -193,42 +287,67 @@ public final class VaultAppModel {
 
     @discardableResult
     public func run(_ operation: (Vault) async throws -> Void) async -> Bool {
-        isBusy = true
         bannerError = nil
-        defer { isBusy = false }
+        if let error = await runReturningError(operation) {
+            bannerError = error
+            return false
+        }
+        return true
+    }
+
+    public func runReturningError(_ operation: (Vault) async throws -> Void) async -> String? {
+        busyCount += 1
+        defer { busyCount -= 1 }
 
         do {
             try await operation(vault)
             await refreshFromVault()
-            return true
+            return nil
         } catch let error as VaultError {
-            bannerError = Self.formatError(error)
-            return false
+            return Self.formatError(error)
         } catch let error as ValidationError {
-            bannerError = Self.formatValidationError(error)
-            return false
+            return Self.formatValidationError(error)
         } catch {
-            bannerError = error.localizedDescription
-            return false
+            return error.localizedDescription
         }
     }
 
     public func revealSecretTemporarily(poolID: PoolID, keyID: KeyID) async {
         hideRevealedSecret()
+        guard isAppActiveForReveal else { return }
+        let generation = revealGeneration
+        let priorPoolUpdatedAt = snapshot.pool(id: poolID)?.updatedAt
+
         var revealed: SecretMaterial?
         let ok = await run { vault in
             revealed = try await vault.revealSecret(poolID: poolID, keyID: keyID)
         }
-        guard ok, let secret = revealed else { return }
-
-        guard let slot = snapshot.pool(id: poolID)?.slots.first(where: { $0.id == keyID }) else {
+        guard ok,
+              let secret = revealed,
+              revealGeneration == generation,
+              !Task.isCancelled,
+              isAppActiveForReveal
+        else {
             return
         }
+
+        guard let pool = snapshot.pool(id: poolID),
+              let slot = pool.slots.first(where: { $0.id == keyID }),
+              KeyFingerprint.derive(from: secret) == slot.fingerprint
+        else {
+            return
+        }
+        if let priorPoolUpdatedAt, pool.updatedAt > priorPoolUpdatedAt {
+            return
+        }
+
         let expiresAt = clock().addingTimeInterval(revealTTLSeconds)
         revealedSecret = RevealedSecretState(
             poolID: poolID,
             keyID: keyID,
+            label: slot.label,
             fingerprint: slot.fingerprint,
+            poolUpdatedAt: pool.updatedAt,
             secret: secret,
             expiresAt: expiresAt
         )
@@ -236,6 +355,7 @@ public final class VaultAppModel {
     }
 
     public func hideRevealedSecret() {
+        revealGeneration &+= 1
         revealExpiryTask?.cancel()
         revealExpiryTask = nil
         revealedSecret = nil
@@ -265,15 +385,23 @@ public final class VaultAppModel {
 
     public func refreshFromVault() async {
         let latest = await vault.snapshot()
-        applySnapshot(latest)
+        guard !Task.isCancelled else { return }
+        applySnapshot(latest, scheduleAudit: false)
+        if let mcpHost {
+            let status = await mcpHost.currentStatus()
+            guard !Task.isCancelled else { return }
+            mcpStatus = status
+        }
         await refreshAuditEvents()
     }
 
     public func refreshAuditEvents() async {
         do {
             let events = try await vault.recentAuditEvents(limit: Self.defaultAuditLimit, poolID: nil)
+            guard !Task.isCancelled else { return }
             auditEvents = events
         } catch {
+            guard !Task.isCancelled else { return }
             bannerError = Self.formatError(error)
         }
     }
@@ -302,7 +430,7 @@ public final class VaultAppModel {
         }
     }
 
-    private func applySnapshot(_ nextSnapshot: VaultSnapshot) {
+    private func applySnapshot(_ nextSnapshot: VaultSnapshot, scheduleAudit: Bool = true) {
         snapshot = nextSnapshot
         displayNow = clock()
 
@@ -321,14 +449,21 @@ public final class VaultAppModel {
 
         reconcileRevealedSecret(against: nextSnapshot)
         reconcileCooldownTicker()
-        scheduleAuditRefresh()
+        if scheduleAudit {
+            scheduleAuditRefresh()
+        } else {
+            auditRefreshTask?.cancel()
+            auditRefreshTask = nil
+        }
     }
 
     private func reconcileRevealedSecret(against nextSnapshot: VaultSnapshot) {
         guard let current = revealedSecret else { return }
         guard let pool = nextSnapshot.pool(id: current.poolID),
               let slot = pool.slots.first(where: { $0.id == current.keyID }),
-              slot.fingerprint == current.fingerprint
+              slot.fingerprint == current.fingerprint,
+              slot.label == current.label,
+              pool.updatedAt <= current.poolUpdatedAt
         else {
             hideRevealedSecret()
             return
@@ -338,21 +473,22 @@ public final class VaultAppModel {
     private func scheduleRevealAutoWipe() {
         revealExpiryTask?.cancel()
         let ttl = revealTTLSeconds
+        let generation = revealGeneration
         revealExpiryTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .seconds(ttl))
             } catch {
                 return
             }
-            guard !Task.isCancelled else { return }
-            self?.hideRevealedSecret()
+            guard let self, !Task.isCancelled, self.revealGeneration == generation else { return }
+            self.hideRevealedSecret()
         }
     }
 
     private func scheduleAuditRefresh() {
         auditRefreshTask?.cancel()
         auditRefreshTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             await self.refreshAuditEvents()
         }
     }
@@ -371,6 +507,7 @@ public final class VaultAppModel {
     private func reconcileCooldownTicker() {
         let shouldRun = hasAnyCoolingDownSlot(at: displayNow)
         if !shouldRun {
+            cooldownTickerGeneration &+= 1
             cooldownTickerTask?.cancel()
             cooldownTickerTask = nil
             isCooldownTickerRunning = false
@@ -378,13 +515,16 @@ public final class VaultAppModel {
         }
 
         guard cooldownTickerTask == nil else { return }
+        cooldownTickerGeneration &+= 1
+        let myGeneration = cooldownTickerGeneration
         isCooldownTickerRunning = true
         let interval = cooldownTickInterval
         cooldownTickerTask = Task { @MainActor [weak self] in
-            guard let self else { return }
             defer {
-                self.cooldownTickerTask = nil
-                self.isCooldownTickerRunning = false
+                if let self, self.cooldownTickerGeneration == myGeneration {
+                    self.cooldownTickerTask = nil
+                    self.isCooldownTickerRunning = false
+                }
             }
             while !Task.isCancelled {
                 do {
@@ -392,7 +532,12 @@ public final class VaultAppModel {
                 } catch {
                     return
                 }
-                if Task.isCancelled { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.cooldownTickerGeneration == myGeneration
+                else {
+                    return
+                }
                 self.displayNow = self.clock()
                 if !self.hasAnyCoolingDownSlot(at: self.displayNow) {
                     return
@@ -481,7 +626,7 @@ public final class VaultAppModel {
         }
     }
 
-    public static func formatDuration(_ totalSeconds: Int) -> String {
+    public nonisolated static func formatDuration(_ totalSeconds: Int) -> String {
         let clamped = max(0, totalSeconds)
         let days = clamped / 86_400
         let hours = (clamped % 86_400) / 3_600
@@ -497,6 +642,21 @@ public final class VaultAppModel {
             return "\(minutes)m \(String(format: "%02d", seconds))s"
         }
         return "\(seconds)s"
+    }
+
+    public static func formatFailureReason(_ reason: EnvSyncFailureReason) -> String {
+        switch reason {
+        case .parentDirectoryMissing:
+            return "Parent directory missing"
+        case .symlinkTargetRejected:
+            return "Symlink rejected"
+        case .unsupportedMultilineSecret:
+            return "Multiline secret"
+        case .permissionDenied:
+            return "Permission denied"
+        case .ioError(let detail):
+            return detail
+        }
     }
 
     public static func formatPolicyLabel(_ policy: MCPAccessPolicy) -> String {

@@ -44,12 +44,14 @@ public struct MCPSetupView: View {
                     endpointRow(
                         title: "Unix Socket",
                         value: socketDisplayPath,
-                        copyNotice: "Copied MCP socket path"
+                        copyNotice: "Copied MCP socket path",
+                        isCopyEnabled: listeningSocketPath != nil
                     )
                     endpointRow(
                         title: "Stdio Bridge",
                         value: model.bridgePath.rawValue,
-                        copyNotice: "Copied stdio bridge path"
+                        copyNotice: "Copied stdio bridge path",
+                        isCopyEnabled: true
                     )
                 }
             }
@@ -73,14 +75,23 @@ public struct MCPSetupView: View {
         }
     }
 
-    private var socketDisplayPath: String {
+    private var listeningSocketPath: String? {
         if case .running(let path) = model.mcpStatus.state {
             return path.rawValue
         }
-        return "Not listening"
+        return nil
     }
 
-    private func endpointRow(title: String, value: String, copyNotice: String) -> some View {
+    private var socketDisplayPath: String {
+        listeningSocketPath ?? "Not listening"
+    }
+
+    private func endpointRow(
+        title: String,
+        value: String,
+        copyNotice: String,
+        isCopyEnabled: Bool
+    ) -> some View {
         HStack(spacing: 10) {
             Text(title)
                 .font(.caption.weight(.semibold))
@@ -104,6 +115,7 @@ public struct MCPSetupView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(!isCopyEnabled)
             .help("Copy \(title)")
         }
     }

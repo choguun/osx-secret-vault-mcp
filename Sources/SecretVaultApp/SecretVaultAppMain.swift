@@ -112,7 +112,8 @@ internal final class AppRuntime: TestDriverHostDelegate {
     private var mcpHost: MCPServerHost?
     private var testDriverServer: TestDriverServer?
     private var bootTask: Task<Void, Never>?
-    private var shutdownCompleted = false
+    private var bootStarted = false
+    private var shutdownStarted = false
 
     private weak var mainWindow: NSWindow?
     private var fallbackWindow: NSWindow?
@@ -128,36 +129,45 @@ internal final class AppRuntime: TestDriverHostDelegate {
 
     func registerMainWindow(_ window: NSWindow) {
         mainWindow = window
+        appModel?.attachMainWindow(window)
     }
 
     func startIfNeeded() {
-        guard bootTask == nil else { return }
+        guard !shutdownStarted && !bootStarted && bootTask == nil else { return }
+        bootStarted = true
         bootTask = Task { @MainActor [weak self] in
             await self?.performBoot()
         }
     }
 
-    func beginShutdown() -> (host: MCPServerHost?, instanceGuard: SingleInstanceGuard?) {
-        guard !shutdownCompleted else { return (nil, nil) }
-        shutdownCompleted = true
+    func beginShutdown() -> (
+        host: MCPServerHost?,
+        instanceGuard: SingleInstanceGuard?,
+        pendingBoot: Task<Void, Never>?
+    ) {
+        guard !shutdownStarted else { return (nil, nil, nil) }
+        shutdownStarted = true
 
+        let pendingBoot = bootTask
         bootTask?.cancel()
         bootTask = nil
 
         testDriverServer?.stop()
         testDriverServer = nil
 
+        appModel?.clipboardGuard.clearNowIfOwned()
         appModel?.stopObserving()
 
         let host = mcpHost
         mcpHost = nil
         let guardToRelease = instanceGuard
         instanceGuard = nil
-        return (host, guardToRelease)
+        return (host, guardToRelease, pendingBoot)
     }
 
     func shutdown() async {
-        let (host, guardToRelease) = beginShutdown()
+        let (host, guardToRelease, pendingBoot) = beginShutdown()
+        await pendingBoot?.value
         if let host {
             await host.stop()
         }
@@ -217,6 +227,7 @@ internal final class AppRuntime: TestDriverHostDelegate {
         window.orderFrontRegardless()
         fallbackWindow = window
         mainWindow = window
+        model.attachMainWindow(window)
         return window
     }
 
@@ -256,6 +267,13 @@ internal final class AppRuntime: TestDriverHostDelegate {
     }
 
     private func performBoot() async {
+        defer { bootTask = nil }
+        guard !Task.isCancelled && !shutdownStarted else { return }
+
+        var createdHost: MCPServerHost?
+        var createdModel: VaultAppModel?
+        var createdDriver: TestDriverServer?
+
         do {
             let paths = try VaultPaths.resolve(
                 appSupportDirectory: options.appSupportDirectory,
@@ -281,14 +299,23 @@ internal final class AppRuntime: TestDriverHostDelegate {
                 appSupportDirectory: options.appSupportDirectory,
                 keychainService: serviceName
             )
+            guard !Task.isCancelled && !shutdownStarted else { return }
 
             let host = MCPServerHost(
                 vault: vault,
                 socketPath: socketPath,
                 expectedBridgeExecutablePath: bridgePath
             )
-            try await host.start()
+            createdHost = host
             self.mcpHost = host
+            try await host.start()
+            guard !Task.isCancelled && !shutdownStarted else {
+                if self.mcpHost === host {
+                    self.mcpHost = nil
+                }
+                await host.stop()
+                return
+            }
 
             let clipboardGuard = ClipboardGuard(clearAfterSeconds: options.clipboardTTLSeconds)
             let model = VaultAppModel(
@@ -298,9 +325,16 @@ internal final class AppRuntime: TestDriverHostDelegate {
                 clipboardGuard: clipboardGuard,
                 revealTTLSeconds: options.revealTTLSeconds
             )
-            model.startObserving()
+            createdModel = model
             await model.refreshFromVault()
-            self.appModel = model
+            guard !Task.isCancelled && !shutdownStarted else {
+                model.stopObserving()
+                if self.mcpHost === host {
+                    self.mcpHost = nil
+                }
+                await host.stop()
+                return
+            }
 
             if let driverPathRaw = options.testDriverSocketPath {
                 let driverSocketPath = try AbsoluteFilePath(driverPathRaw)
@@ -310,15 +344,46 @@ internal final class AppRuntime: TestDriverHostDelegate {
                     appModel: model,
                     hostDelegate: self
                 )
+                createdDriver = server
                 try server.start()
+                guard !Task.isCancelled && !shutdownStarted else {
+                    server.stop()
+                    model.stopObserving()
+                    if self.mcpHost === host {
+                        self.mcpHost = nil
+                    }
+                    await host.stop()
+                    return
+                }
                 self.testDriverServer = server
             }
-        } catch let error as VaultError {
-            startupError = VaultAppModel.formatError(error)
-        } catch let error as ValidationError {
-            startupError = VaultAppModel.formatValidationError(error)
+
+            if let window = existingMainWindow() {
+                model.attachMainWindow(window)
+            }
+            model.startObserving()
+            self.appModel = model
         } catch {
-            startupError = error.localizedDescription
+            createdDriver?.stop()
+            if self.testDriverServer === createdDriver {
+                self.testDriverServer = nil
+            }
+            createdModel?.stopObserving()
+            if let host = createdHost {
+                if self.mcpHost === host {
+                    self.mcpHost = nil
+                }
+                await host.stop()
+            }
+            guard !Task.isCancelled && !shutdownStarted else { return }
+
+            if let vaultError = error as? VaultError {
+                startupError = VaultAppModel.formatError(vaultError)
+            } else if let validationError = error as? ValidationError {
+                startupError = VaultAppModel.formatValidationError(validationError)
+            } else {
+                startupError = error.localizedDescription
+            }
         }
     }
 
@@ -383,15 +448,18 @@ internal final class SecretVaultAppDelegate: NSObject, NSApplicationDelegate {
         guard let runtime else {
             return .terminateNow
         }
-        let (host, guardToRelease) = runtime.beginShutdown()
-        guard let host else {
+        let (host, guardToRelease, pendingBoot) = runtime.beginShutdown()
+        guard host != nil || pendingBoot != nil else {
             guardToRelease?.release()
             return .terminateNow
         }
         // Detach off MainActor and reply via CFRunLoopPerformBlock (not DispatchQueue.main)
         // so termination never deadlocks when terminate(nil) is invoked from a main-queue block.
         Task.detached(priority: .userInitiated) {
-            await host.stop()
+            await pendingBoot?.value
+            if let host {
+                await host.stop()
+            }
             guardToRelease?.release()
             AppRuntime.performOnMainRunLoop {
                 NSApplication.shared.reply(toApplicationShouldTerminate: true)

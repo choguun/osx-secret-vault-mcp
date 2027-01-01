@@ -108,6 +108,15 @@ public final class ClipboardGuard {
         _ = driver.clearContents()
     }
 
+    public func clearNowIfOwned() {
+        clearTask?.cancel()
+        clearTask = nil
+        guard let expectedChangeCount = pendingChangeCount else { return }
+        pendingChangeCount = nil
+        guard driver.changeCount == expectedChangeCount else { return }
+        _ = driver.clearContents()
+    }
+
     public func cancelPendingClear() {
         clearTask?.cancel()
         clearTask = nil

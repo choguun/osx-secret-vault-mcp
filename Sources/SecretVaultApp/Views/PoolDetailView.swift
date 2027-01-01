@@ -9,6 +9,7 @@ public struct PoolDetailView: View {
     @State private var showingEditPool = false
     @State private var showingAddKey = false
     @State private var editingSlot: KeySlot?
+    @State private var keyPendingDeletion: KeySlot?
     @State private var confirmingDeletePool = false
 
     public init(model: VaultAppModel, pool: SecretPool) {
@@ -34,6 +35,7 @@ public struct PoolDetailView: View {
                 headerCard
                 keysCard
                 EnvTargetsSectionView(model: model, pool: pool)
+                    .id(pool.id)
             }
             .padding(22)
         }
@@ -57,6 +59,33 @@ public struct PoolDetailView: View {
             }
         } message: {
             Text("This removes the pool metadata and deletes all \(pool.slots.count) stored API keys from the macOS Login Keychain.")
+        }
+        .alert(
+            "Delete API Key?",
+            isPresented: Binding(
+                get: { keyPendingDeletion != nil },
+                set: { isPresented in
+                    if !isPresented { keyPendingDeletion = nil }
+                }
+            ),
+            presenting: keyPendingDeletion
+        ) { slot in
+            Button("Cancel", role: .cancel) {
+                keyPendingDeletion = nil
+            }
+            Button("Delete", role: .destructive) {
+                keyPendingDeletion = nil
+                if model.revealedSecret?.keyID == slot.id {
+                    model.hideRevealedSecret()
+                }
+                Task {
+                    await model.run { vault in
+                        try await vault.deleteKey(poolID: pool.id, keyID: slot.id)
+                    }
+                }
+            }
+        } message: { slot in
+            Text("Delete '\(slot.label)' (\(slot.fingerprint.maskedDisplay)) from '\(pool.displayName)'? Its secret will be permanently removed from the macOS Login Keychain.")
         }
     }
 
@@ -411,11 +440,7 @@ public struct PoolDetailView: View {
                 .disabled(model.isBusy)
 
                 Button(role: .destructive) {
-                    Task {
-                        await model.run { vault in
-                            try await vault.deleteKey(poolID: pool.id, keyID: slot.id)
-                        }
-                    }
+                    keyPendingDeletion = slot
                 } label: {
                     Image(systemName: "trash")
                 }

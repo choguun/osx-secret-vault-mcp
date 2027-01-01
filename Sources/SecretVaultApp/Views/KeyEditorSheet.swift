@@ -11,7 +11,7 @@ public struct KeyEditorSheet: View {
     @State private var label: String
     @State private var secretText = ""
     @State private var resetAvailabilityOnReplace = true
-    @State private var validationMessage: String?
+    @State private var localError: String?
 
     public init(model: VaultAppModel, pool: SecretPool, editingSlot: KeySlot?) {
         self.model = model
@@ -59,7 +59,7 @@ public struct KeyEditorSheet: View {
             }
             .formStyle(.grouped)
 
-            if let errorText = validationMessage ?? model.bannerError {
+            if let errorText = localError {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
@@ -72,6 +72,7 @@ public struct KeyEditorSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") {
+                    localError = nil
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
@@ -89,10 +90,10 @@ public struct KeyEditorSheet: View {
     }
 
     private func save() {
-        validationMessage = nil
+        localError = nil
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedLabel.isEmpty else {
-            validationMessage = "Key label cannot be empty."
+            localError = "Key label cannot be empty."
             return
         }
 
@@ -103,13 +104,14 @@ public struct KeyEditorSheet: View {
                 do {
                     replacement = try SecretMaterial(trimmedSecret)
                 } catch {
-                    validationMessage = VaultAppModel.formatValidationError(error)
+                    localError = VaultAppModel.formatValidationError(error)
                     return
                 }
             }
 
+            model.hideRevealedSecret()
             Task {
-                let ok = await model.run { vault in
+                let error = await model.runReturningError { vault in
                     if trimmedLabel != slot.label {
                         _ = try await vault.updateKeyLabel(
                             poolID: pool.id,
@@ -126,7 +128,11 @@ public struct KeyEditorSheet: View {
                         )
                     }
                 }
-                if ok { dismiss() }
+                if let error {
+                    localError = error
+                } else {
+                    dismiss()
+                }
             }
             return
         }
@@ -135,19 +141,23 @@ public struct KeyEditorSheet: View {
         do {
             material = try SecretMaterial(secretText)
         } catch {
-            validationMessage = VaultAppModel.formatValidationError(error)
+            localError = VaultAppModel.formatValidationError(error)
             return
         }
 
         Task {
-            let ok = await model.run { vault in
+            let error = await model.runReturningError { vault in
                 _ = try await vault.addKey(
                     poolID: pool.id,
                     label: trimmedLabel,
                     secret: material
                 )
             }
-            if ok { dismiss() }
+            if let error {
+                localError = error
+            } else {
+                dismiss()
+            }
         }
     }
 }

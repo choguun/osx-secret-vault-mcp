@@ -77,6 +77,13 @@ public struct EnvTargetsSectionView: View {
                 }
             }
         }
+        .onChange(of: pool.id) { _, _ in
+            showingAddForm = false
+            filePathText = ""
+            variableNameText = ""
+            selectedFormat = .dotenv
+            formError = nil
+        }
     }
 
     private var addTargetForm: some View {
@@ -180,7 +187,7 @@ public struct EnvTargetsSectionView: View {
             return StatusPill(text: "Skipped · Exhausted", tint: .orange, systemImage: "hourglass")
         case .failed(_, let reason):
             return StatusPill(
-                text: "Failed · \(Self.formatFailureReason(reason))",
+                text: "Failed · \(VaultAppModel.formatFailureReason(reason))",
                 tint: .red,
                 systemImage: "exclamationmark.triangle.fill"
             )
@@ -214,61 +221,57 @@ public struct EnvTargetsSectionView: View {
             variableName: varName,
             format: selectedFormat
         )
-        let updatedTargets = pool.envSyncTargets + [newTarget]
+        let poolID = pool.id
 
         Task {
-            let ok = await model.run { vault in
+            let error = await model.runReturningError { vault in
+                guard let latest = await vault.snapshot().pool(id: poolID) else {
+                    throw VaultError.poolIDNotFound(poolID)
+                }
+                let updatedTargets = latest.envSyncTargets + [newTarget]
                 _ = try await vault.updatePool(
-                    id: pool.id,
+                    id: latest.id,
                     UpdatePoolInput(
-                        slug: pool.slug,
-                        displayName: pool.displayName,
-                        note: pool.note,
-                        accessPolicy: pool.accessPolicy,
-                        cooldownPolicy: pool.cooldownPolicy,
+                        slug: latest.slug,
+                        displayName: latest.displayName,
+                        note: latest.note,
+                        accessPolicy: latest.accessPolicy,
+                        cooldownPolicy: latest.cooldownPolicy,
                         envSyncTargets: updatedTargets
                     )
                 )
             }
-            if ok {
+            if let error {
+                formError = error
+            } else {
                 filePathText = ""
                 variableNameText = ""
+                formError = nil
                 showingAddForm = false
             }
         }
     }
 
     private func removeTarget(_ target: EnvSyncTarget) {
-        let remaining = pool.envSyncTargets.filter { $0.id != target.id }
+        let poolID = pool.id
         Task {
             await model.run { vault in
+                guard let latest = await vault.snapshot().pool(id: poolID) else {
+                    throw VaultError.poolIDNotFound(poolID)
+                }
+                let remaining = latest.envSyncTargets.filter { $0.id != target.id }
                 _ = try await vault.updatePool(
-                    id: pool.id,
+                    id: latest.id,
                     UpdatePoolInput(
-                        slug: pool.slug,
-                        displayName: pool.displayName,
-                        note: pool.note,
-                        accessPolicy: pool.accessPolicy,
-                        cooldownPolicy: pool.cooldownPolicy,
+                        slug: latest.slug,
+                        displayName: latest.displayName,
+                        note: latest.note,
+                        accessPolicy: latest.accessPolicy,
+                        cooldownPolicy: latest.cooldownPolicy,
                         envSyncTargets: remaining
                     )
                 )
             }
-        }
-    }
-
-    public static func formatFailureReason(_ reason: EnvSyncFailureReason) -> String {
-        switch reason {
-        case .parentDirectoryMissing:
-            return "Parent directory missing"
-        case .symlinkTargetRejected:
-            return "Symlink rejected"
-        case .unsupportedMultilineSecret:
-            return "Multiline secret"
-        case .permissionDenied:
-            return "Permission denied"
-        case .ioError(let detail):
-            return detail
         }
     }
 }

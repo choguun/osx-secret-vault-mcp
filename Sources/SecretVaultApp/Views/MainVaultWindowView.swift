@@ -170,6 +170,7 @@ public struct MainVaultWindowView: View {
                 case .pool(let poolID):
                     if let pool = model.snapshot.pool(id: poolID) {
                         PoolDetailView(model: model, pool: pool)
+                            .id(pool.id)
                     } else {
                         emptyStateView
                     }

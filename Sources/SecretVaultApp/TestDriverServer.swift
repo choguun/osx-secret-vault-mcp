@@ -37,6 +37,7 @@ internal enum TestDriverServerError: Error, CustomStringConvertible {
 
 internal final class TestDriverServer: @unchecked Sendable {
     private static let maxRequestLineBytes = 1024 * 1024
+    private static let maxConcurrentConnections = 8
 
     private struct SocketInode {
         let dev: dev_t
@@ -53,6 +54,7 @@ internal final class TestDriverServer: @unchecked Sendable {
     private var acceptSource: DispatchSourceRead?
     private var listenFD: Int32 = -1
     private var ownedInode: SocketInode?
+    private var activeConnections = 0
     private var stopped = false
 
     init(
@@ -149,12 +151,35 @@ internal final class TestDriverServer: @unchecked Sendable {
                 continue
             }
 
+            stateLock.lock()
+            let canAccept = !stopped && activeConnections < Self.maxConcurrentConnections
+            if canAccept {
+                activeConnections += 1
+            }
+            stateLock.unlock()
+
+            guard canAccept else {
+                Darwin.close(clientFD)
+                continue
+            }
+
             Task.detached(priority: .userInitiated) { [weak self] in
-                defer { Darwin.close(clientFD) }
+                defer {
+                    Darwin.close(clientFD)
+                    self?.releaseConnectionSlot()
+                }
                 guard let self else { return }
                 await self.serveClient(fd: clientFD)
             }
         }
+    }
+
+    private func releaseConnectionSlot() {
+        stateLock.lock()
+        if activeConnections > 0 {
+            activeConnections -= 1
+        }
+        stateLock.unlock()
     }
 
     private func serveClient(fd: Int32) async {
@@ -355,7 +380,7 @@ internal final class TestDriverServer: @unchecked Sendable {
                     entry["failure_reason"] = NSNull()
                 case .failed(_, let reason):
                     entry["status"] = "failed"
-                    entry["failure_reason"] = EnvTargetsSectionView.formatFailureReason(reason)
+                    entry["failure_reason"] = VaultAppModel.formatFailureReason(reason)
                 }
                 return entry
             }
@@ -472,21 +497,28 @@ internal final class TestDriverServer: @unchecked Sendable {
             return ["ok": true, "selected_section": "pool:\(pool.slug.rawValue)"]
 
         case "audit":
+            let resolvedPoolFilter: PoolID?
             if let filterSlug = payload["pool_slug"] as? String, !filterSlug.isEmpty {
                 guard let slug = try? PoolSlug(filterSlug),
                       let pool = appModel.snapshot.pool(slug: slug)
                 else {
                     return ["ok": false, "error": "Pool '\(filterSlug)' not found for audit filter"]
                 }
-                appModel.auditPoolFilter = pool.id
+                resolvedPoolFilter = pool.id
             } else {
-                appModel.auditPoolFilter = nil
+                resolvedPoolFilter = nil
             }
+            let resolvedActionFilter: AuditAction?
             if let actionRaw = payload["action"] as? String, !actionRaw.isEmpty {
-                appModel.auditActionFilter = AuditAction(rawValue: actionRaw)
+                guard let parsedAction = AuditAction(rawValue: actionRaw) else {
+                    return ["ok": false, "error": "Unknown audit action filter '\(actionRaw)'"]
+                }
+                resolvedActionFilter = parsedAction
             } else {
-                appModel.auditActionFilter = nil
+                resolvedActionFilter = nil
             }
+            appModel.auditPoolFilter = resolvedPoolFilter
+            appModel.auditActionFilter = resolvedActionFilter
             appModel.selectedSection = .auditLog
             await appModel.refreshAuditEvents()
             return ["ok": true, "selected_section": "audit", "audit_count": appModel.filteredAuditEvents.count]
@@ -638,16 +670,19 @@ internal final class TestDriverServer: @unchecked Sendable {
                 return ["ok": false, "error": VaultAppModel.formatValidationError(error)]
             }
 
-            let updatedTargets = pool.envSyncTargets + [target]
             let ok = await appModel.run { vault in
+                guard let latest = await vault.snapshot().pool(id: pool.id) else {
+                    throw VaultError.poolIDNotFound(pool.id)
+                }
+                let updatedTargets = latest.envSyncTargets + [target]
                 _ = try await vault.updatePool(
-                    id: pool.id,
+                    id: latest.id,
                     UpdatePoolInput(
-                        slug: pool.slug,
-                        displayName: pool.displayName,
-                        note: pool.note,
-                        accessPolicy: pool.accessPolicy,
-                        cooldownPolicy: pool.cooldownPolicy,
+                        slug: latest.slug,
+                        displayName: latest.displayName,
+                        note: latest.note,
+                        accessPolicy: latest.accessPolicy,
+                        cooldownPolicy: latest.cooldownPolicy,
                         envSyncTargets: updatedTargets
                     )
                 )
@@ -1054,6 +1089,12 @@ internal final class TestDriverServer: @unchecked Sendable {
         }
         defer { Darwin.close(probeFD) }
 
+        _ = fcntl(probeFD, F_SETFD, FD_CLOEXEC)
+        let probeFlags = fcntl(probeFD, F_GETFL, 0)
+        if probeFlags >= 0 {
+            _ = fcntl(probeFD, F_SETFL, probeFlags | O_NONBLOCK)
+        }
+
         var addr = try makeSockAddr(for: socketPath)
         let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
         let rc = withUnsafePointer(to: &addr) { ptr in
@@ -1064,9 +1105,18 @@ internal final class TestDriverServer: @unchecked Sendable {
         if rc == 0 {
             throw TestDriverServerError.bindFailed("Test driver socket already active: \(socketPath.rawValue)")
         }
-        if errno == ECONNREFUSED {
-            _ = unlink(socketPath.rawValue)
+        let err = errno
+        if err == ECONNREFUSED {
+            if unlink(socketPath.rawValue) != 0 && errno != ENOENT {
+                let unlinkErr = errno
+                throw TestDriverServerError.bindFailed(
+                    "Failed to remove stale test driver socket \(socketPath.rawValue): \(String(cString: strerror(unlinkErr)))"
+                )
+            }
             return
+        }
+        if err == EAGAIN || err == EINPROGRESS || err == EISCONN || err == EWOULDBLOCK {
+            throw TestDriverServerError.bindFailed("Test driver socket already active: \(socketPath.rawValue)")
         }
         throw TestDriverServerError.bindFailed("Test driver socket busy: \(socketPath.rawValue)")
     }
@@ -1110,6 +1160,19 @@ internal final class TestDriverServer: @unchecked Sendable {
             Darwin.close(fd)
             unlinkOwnedSocketIfPresent(at: socketPath, expectedInode: inode)
             throw TestDriverServerError.bindFailed("chmod(0600) failed on test driver socket")
+        }
+
+        var verifiedStat = stat()
+        guard lstat(socketPath.rawValue, &verifiedStat) == 0,
+              (verifiedStat.st_mode & S_IFMT) == S_IFSOCK,
+              (verifiedStat.st_mode & 0o777) == 0o600,
+              verifiedStat.st_uid == getuid(),
+              verifiedStat.st_dev == inode.dev,
+              verifiedStat.st_ino == inode.ino
+        else {
+            Darwin.close(fd)
+            unlinkOwnedSocketIfPresent(at: socketPath, expectedInode: inode)
+            throw TestDriverServerError.bindFailed("Test driver socket permissions verification failed")
         }
 
         guard Darwin.listen(fd, 16) == 0 else {

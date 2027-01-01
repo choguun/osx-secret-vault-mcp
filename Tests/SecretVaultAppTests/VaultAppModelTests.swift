@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import XCTest
 @testable import SecretVaultApp
@@ -45,6 +46,7 @@ private final class InMemoryPasteboardDriver: PasteboardDriver {
 private final class MutableClock: @unchecked Sendable {
     private let lock = NSLock()
     private var current: Date
+    private var reads = 0
 
     init(_ initial: Date = Date()) {
         self.current = initial
@@ -52,8 +54,16 @@ private final class MutableClock: @unchecked Sendable {
 
     func now() -> Date {
         lock.lock()
+        reads += 1
+        let value = current
+        lock.unlock()
+        return value
+    }
+
+    var readCount: Int {
+        lock.lock()
         defer { lock.unlock() }
-        return current
+        return reads
     }
 
     func advance(by seconds: TimeInterval) {
@@ -61,6 +71,14 @@ private final class MutableClock: @unchecked Sendable {
         current = current.addingTimeInterval(seconds)
         lock.unlock()
     }
+}
+
+@MainActor
+private final class StubDriverHostDelegate: TestDriverHostDelegate {
+    func driverMainWindowIsVisible() -> Bool { false }
+    func driverEnsureMainWindow() -> NSWindow? { nil }
+    func driverOpenMainWindow() {}
+    func driverRequestQuit() {}
 }
 
 @MainActor
@@ -255,6 +273,38 @@ final class VaultAppModelTests: XCTestCase {
         XCTAssertNil(model.revealedSecret)
 
         await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertNil(model.revealedSecret)
+
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(30))
+
+        await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertNotNil(model.revealedSecret)
+
+        let mainWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        mainWindow.title = "Secret Vault"
+        model.attachMainWindow(mainWindow)
+
+        let unrelatedWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        center.post(name: NSWindow.willCloseNotification, object: unrelatedWindow)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertNotNil(model.revealedSecret)
+
+        center.post(name: NSWindow.willCloseNotification, object: mainWindow)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(model.revealedSecret)
+
+        await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
         XCTAssertNotNil(model.revealedSecret)
         let replaceOK = await model.run { vault in
             _ = try await vault.replaceKeySecret(
@@ -273,6 +323,407 @@ final class VaultAppModelTests: XCTestCase {
         }
         XCTAssertTrue(deleteOK)
         XCTAssertNil(model.revealedSecret)
+    }
+
+    func testHideOrResignDuringInFlightRevealDoesNotResurrectSecret() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let center = NotificationCenter()
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver()),
+            revealTTLSeconds: 5,
+            notificationCenter: center
+        )
+        defer { model.stopObserving() }
+
+        var poolID: PoolID?
+        var keyID: KeyID?
+        let setupOK = await model.run { vault in
+            let pool = try await vault.createPool(
+                CreatePoolInput(slug: try PoolSlug("race-reveal"), displayName: "Race Reveal", accessPolicy: .autoApprove)
+            )
+            poolID = pool.id
+            let slot = try await vault.addKey(
+                poolID: pool.id,
+                label: "Primary",
+                secret: try SecretMaterial("sk-race-reveal-111122223333")
+            )
+            keyID = slot.id
+        }
+        XCTAssertTrue(setupOK)
+
+        let targetPoolID = try XCTUnwrap(poolID)
+        let targetKeyID = try XCTUnwrap(keyID)
+
+        let hideRaceTask = Task {
+            await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        }
+        await Task.yield()
+        XCTAssertTrue(model.isBusy)
+        XCTAssertNil(model.revealedSecret)
+        model.hideRevealedSecret()
+        await hideRaceTask.value
+        XCTAssertNil(model.revealedSecret)
+
+        let resignRaceTask = Task {
+            await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        }
+        await Task.yield()
+        XCTAssertTrue(model.isBusy)
+        XCTAssertNil(model.revealedSecret)
+        center.post(name: NSApplication.didResignActiveNotification, object: nil)
+        await resignRaceTask.value
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(model.revealedSecret)
+
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(30))
+        await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertEqual(model.revealedSecret?.exposedValue, "sk-race-reveal-111122223333")
+    }
+
+    func testEditingRevealedKeyLabelOrCollidingFingerprintReplaceClearsReveal() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver()),
+            revealTTLSeconds: 5
+        )
+        defer { model.stopObserving() }
+
+        var poolID: PoolID?
+        var keyID: KeyID?
+        let initialSecret = try SecretMaterial("sk-collide-AAAA-1111-zzzz")
+        let replacementSecret = try SecretMaterial("sk-collide-BBBB-9999-zzzz")
+        XCTAssertEqual(
+            KeyFingerprint.derive(from: initialSecret),
+            KeyFingerprint.derive(from: replacementSecret)
+        )
+
+        let setupOK = await model.run { vault in
+            let pool = try await vault.createPool(
+                CreatePoolInput(slug: try PoolSlug("collide-pool"), displayName: "Collide Pool", accessPolicy: .autoApprove)
+            )
+            poolID = pool.id
+            let slot = try await vault.addKey(
+                poolID: pool.id,
+                label: "Original Label",
+                secret: initialSecret
+            )
+            keyID = slot.id
+        }
+        XCTAssertTrue(setupOK)
+
+        let targetPoolID = try XCTUnwrap(poolID)
+        let targetKeyID = try XCTUnwrap(keyID)
+
+        await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertEqual(model.revealedSecret?.exposedValue, "sk-collide-AAAA-1111-zzzz")
+
+        let labelOK = await model.run { vault in
+            _ = try await vault.updateKeyLabel(poolID: targetPoolID, keyID: targetKeyID, label: "Renamed Label")
+        }
+        XCTAssertTrue(labelOK)
+        XCTAssertNil(model.revealedSecret)
+
+        await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertEqual(model.revealedSecret?.exposedValue, "sk-collide-AAAA-1111-zzzz")
+
+        let replaceOK = await model.run { vault in
+            _ = try await vault.replaceKeySecret(
+                poolID: targetPoolID,
+                keyID: targetKeyID,
+                secret: replacementSecret,
+                resetAvailability: false
+            )
+        }
+        XCTAssertTrue(replaceOK)
+        XCTAssertNil(model.revealedSecret)
+    }
+
+    func testRapidCooldownResetAndRecoolKeepsSingleRunningTicker() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let clock = MutableClock(Date())
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver()),
+            cooldownTickInterval: .milliseconds(40),
+            clock: { clock.now() }
+        )
+        defer { model.stopObserving() }
+
+        let slug = try PoolSlug("rapid-ticker")
+        var poolID: PoolID?
+        var key1: KeyID?
+
+        let setupOK = await model.run { vault in
+            let pool = try await vault.createPool(
+                CreatePoolInput(
+                    slug: slug,
+                    displayName: "Rapid Ticker",
+                    accessPolicy: .autoApprove,
+                    cooldownPolicy: CooldownPolicy(baseCooldown: try CooldownDuration(seconds: 20))
+                )
+            )
+            poolID = pool.id
+            let k1 = try await vault.addKey(
+                poolID: pool.id,
+                label: "Key 1",
+                secret: try SecretMaterial("sk-rapid-one-111122223333")
+            )
+            _ = try await vault.addKey(
+                poolID: pool.id,
+                label: "Key 2",
+                secret: try SecretMaterial("sk-rapid-two-444455556666")
+            )
+            key1 = k1.id
+        }
+        XCTAssertTrue(setupOK)
+
+        let targetPoolID = try XCTUnwrap(poolID)
+        _ = try XCTUnwrap(key1)
+
+        for _ in 0..<5 {
+            let activeBeforeFirstCool = try XCTUnwrap(model.snapshot.pool(id: targetPoolID)?.activeKeyID)
+            _ = try await vault.reportQuotaExhausted(
+                slug: slug,
+                keyID: activeBeforeFirstCool,
+                retryAfter: try CooldownDuration(seconds: 20),
+                reason: .rateLimit429,
+                caller: .humanApp
+            )
+            await model.refreshFromVault()
+            XCTAssertTrue(model.isCooldownTickerRunning)
+
+            _ = try await vault.resetCooldown(poolID: targetPoolID, keyID: activeBeforeFirstCool)
+            await model.refreshFromVault()
+            XCTAssertFalse(model.isCooldownTickerRunning)
+
+            let activeBeforeRecool = try XCTUnwrap(model.snapshot.pool(id: targetPoolID)?.activeKeyID)
+            _ = try await vault.reportQuotaExhausted(
+                slug: slug,
+                keyID: activeBeforeRecool,
+                retryAfter: try CooldownDuration(seconds: 20),
+                reason: .rateLimit429,
+                caller: .humanApp
+            )
+            await model.refreshFromVault()
+            XCTAssertTrue(model.isCooldownTickerRunning)
+
+            _ = try await vault.resetCooldown(poolID: targetPoolID, keyID: activeBeforeRecool)
+            await model.refreshFromVault()
+            XCTAssertFalse(model.isCooldownTickerRunning)
+        }
+
+        let finalActive = try XCTUnwrap(model.snapshot.pool(id: targetPoolID)?.activeKeyID)
+        _ = try await vault.reportQuotaExhausted(
+            slug: slug,
+            keyID: finalActive,
+            retryAfter: try CooldownDuration(seconds: 20),
+            reason: .rateLimit429,
+            caller: .humanApp
+        )
+        await model.refreshFromVault()
+        XCTAssertTrue(model.isCooldownTickerRunning)
+
+        let readsBefore = clock.readCount
+        try await Task.sleep(for: .milliseconds(220))
+        let readsDelta = clock.readCount - readsBefore
+
+        XCTAssertTrue(model.isCooldownTickerRunning)
+        XCTAssertGreaterThanOrEqual(readsDelta, 2)
+        XCTAssertLessThanOrEqual(readsDelta, 10)
+
+        clock.advance(by: 30)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(model.isCooldownTickerRunning)
+
+        let settledReads = clock.readCount
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(clock.readCount, settledReads)
+    }
+
+    func testStartStopObservingSymmetryAndCleanDeinit() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let center = NotificationCenter()
+        let bridgePath = try makeBridgePath()
+
+        weak var weakModel: VaultAppModel?
+        do {
+            let model = VaultAppModel(
+                vault: vault,
+                bridgePath: bridgePath,
+                clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver()),
+                revealTTLSeconds: 5,
+                notificationCenter: center
+            )
+            weakModel = model
+
+            var poolID: PoolID?
+            var keyID: KeyID?
+            let ok = await model.run { vault in
+                let pool = try await vault.createPool(
+                    CreatePoolInput(slug: try PoolSlug("sym-pool"), displayName: "Symmetry", accessPolicy: .autoApprove)
+                )
+                poolID = pool.id
+                let slot = try await vault.addKey(
+                    poolID: pool.id,
+                    label: "Primary",
+                    secret: try SecretMaterial("sk-sym-key-111122223333")
+                )
+                keyID = slot.id
+            }
+            XCTAssertTrue(ok)
+
+            model.startObserving()
+            model.stopObserving()
+            model.startObserving()
+
+            let targetPoolID = try XCTUnwrap(poolID)
+            let targetKeyID = try XCTUnwrap(keyID)
+            await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+            XCTAssertNotNil(model.revealedSecret)
+
+            center.post(name: NSApplication.didResignActiveNotification, object: nil)
+            try await Task.sleep(for: .milliseconds(30))
+            XCTAssertNil(model.revealedSecret)
+        }
+
+        await Task.yield()
+        XCTAssertNil(weakModel)
+    }
+
+    func testOverlappingRunCallsMaintainBusyCounterAndRunReturningErrorIsolatesBanner() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver())
+        )
+        defer { model.stopObserving() }
+
+        let firstTask = Task {
+            await model.run { _ in
+                try await Task.sleep(for: .milliseconds(140))
+            }
+        }
+        let secondTask = Task {
+            await model.run { _ in
+                try await Task.sleep(for: .milliseconds(40))
+            }
+        }
+
+        try await Task.sleep(for: .milliseconds(15))
+        XCTAssertTrue(model.isBusy)
+
+        _ = await secondTask.value
+        XCTAssertTrue(model.isBusy)
+
+        _ = await firstTask.value
+        XCTAssertFalse(model.isBusy)
+
+        let duplicateSlug = try PoolSlug("banner-isolation")
+        let created = await model.run { vault in
+            _ = try await vault.createPool(
+                CreatePoolInput(slug: duplicateSlug, displayName: "One", accessPolicy: .autoApprove)
+            )
+        }
+        XCTAssertTrue(created)
+        XCTAssertNil(model.bannerError)
+
+        let localError = await model.runReturningError { vault in
+            _ = try await vault.createPool(
+                CreatePoolInput(slug: duplicateSlug, displayName: "Two", accessPolicy: .autoApprove)
+            )
+        }
+        XCTAssertEqual(localError, "Pool slug 'banner-isolation' is already in use.")
+        XCTAssertNil(model.bannerError)
+    }
+
+    func testPoolEditorResolvedCooldownPolicyPreservesCustomFields() throws {
+        let custom = try CooldownPolicy(
+            baseSeconds: 120,
+            maxBackoffSeconds: 7200,
+            minClampSeconds: 25,
+            maxClampSeconds: 172_800,
+            strikeDecaySeconds: 1800
+        )
+
+        let unchanged = try PoolEditorSheet.resolvedCooldownPolicy(
+            selectedBaseSeconds: 120,
+            existingPolicy: custom
+        )
+        XCTAssertEqual(unchanged, custom)
+
+        let updatedWithinMax = try PoolEditorSheet.resolvedCooldownPolicy(
+            selectedBaseSeconds: 900,
+            existingPolicy: custom
+        )
+        XCTAssertEqual(updatedWithinMax.baseSeconds, 900)
+        XCTAssertEqual(updatedWithinMax.maxBackoffSeconds, 7200)
+        XCTAssertEqual(updatedWithinMax.minClampSeconds, 25)
+        XCTAssertEqual(updatedWithinMax.maxClampSeconds, 172_800)
+        XCTAssertEqual(updatedWithinMax.strikeDecaySeconds, 1800)
+
+        let updatedAboveMax = try PoolEditorSheet.resolvedCooldownPolicy(
+            selectedBaseSeconds: 21_600,
+            existingPolicy: custom
+        )
+        XCTAssertEqual(updatedAboveMax.baseSeconds, 21_600)
+        XCTAssertEqual(updatedAboveMax.maxBackoffSeconds, 21_600)
+        XCTAssertEqual(updatedAboveMax.minClampSeconds, 25)
+        XCTAssertEqual(updatedAboveMax.maxClampSeconds, 172_800)
+        XCTAssertEqual(updatedAboveMax.strikeDecaySeconds, 1800)
+    }
+
+    func testAppRuntimeShutdownBlocksRebootAndCleansSocketOnMidBootCancel() async throws {
+        let runID = UUID().uuidString.lowercased()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sv-rt-\(runID.prefix(8))", isDirectory: true)
+        let socketPath = tempDir.appendingPathComponent("v.sock").path
+        let serviceName = "com.choguun.osx-secret-vault-mcp.rt.\(runID)"
+        defer {
+            try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let options = LaunchOptions(
+            appSupportDirectory: tempDir,
+            keychainService: serviceName,
+            socketPath: socketPath,
+            background: true
+        )
+
+        let shutdownFirstRuntime = AppRuntime(options: options)
+        await shutdownFirstRuntime.shutdown()
+        shutdownFirstRuntime.startIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertNil(shutdownFirstRuntime.appModel)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+
+        let midBootRuntime = AppRuntime(options: options)
+        midBootRuntime.startIfNeeded()
+        await Task.yield()
+        await midBootRuntime.shutdown()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+
+        midBootRuntime.startIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
     }
 
     func testClipboardGuardWritesConcealedTypesAndRespectsChangeCount() async throws {
@@ -297,6 +748,17 @@ final class VaultAppModelTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(220))
         XCTAssertEqual(driver.readString(), "user-copied-note")
         XCTAssertTrue(guardObj.hasPasteboardStringValue())
+
+        guardObj.copySecret(secret)
+        XCTAssertEqual(driver.readString(), "sk-clipboard-secret-111122223333")
+        guardObj.clearNowIfOwned()
+        XCTAssertNil(driver.readString())
+        XCTAssertFalse(guardObj.hasPasteboardStringValue())
+
+        guardObj.copySecret(secret)
+        driver.simulateExternalUserCopy("keep-user-text")
+        guardObj.clearNowIfOwned()
+        XCTAssertEqual(driver.readString(), "keep-user-text")
     }
 
     func testLaunchOptionsParsesKnownFlagsAndIgnoresLaunchServicesFlags() {
@@ -322,5 +784,112 @@ final class VaultAppModelTests: XCTestCase {
         XCTAssertEqual(parsed.testDriverSocketPath, "/tmp/sv-driver.sock")
         XCTAssertEqual(parsed.revealTTLSeconds, 3.5)
         XCTAssertEqual(parsed.clipboardTTLSeconds, 12)
+    }
+
+    func testTestDriverRejectsUnknownAuditActionFilterAndEnforcesSocketMode() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver())
+        )
+        defer { model.stopObserving() }
+
+        let runID = UUID().uuidString.lowercased()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sv-drv-\(runID.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driverSocket = try AbsoluteFilePath(tempDir.appendingPathComponent("d.sock").path)
+        let mcpSocket = try AbsoluteFilePath(tempDir.appendingPathComponent("v.sock").path)
+        let delegate = StubDriverHostDelegate()
+
+        let server = TestDriverServer(
+            socketPath: driverSocket,
+            mcpSocketPath: mcpSocket,
+            appModel: model,
+            hostDelegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        var st = stat()
+        XCTAssertEqual(lstat(driverSocket.rawValue, &st), 0)
+        XCTAssertEqual(st.st_mode & S_IFMT, S_IFSOCK)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        let response = try await Self.sendDriverRequest(
+            to: driverSocket.rawValue,
+            json: #"{"cmd":"select_section","section":"audit","action":"not_a_real_action"}"#
+        )
+        XCTAssertEqual(response["ok"] as? Bool, false)
+        XCTAssertEqual(
+            response["error"] as? String,
+            "Unknown audit action filter 'not_a_real_action'"
+        )
+        XCTAssertNil(model.auditActionFilter)
+    }
+
+    private static func sendDriverRequest(
+        to socketPath: String,
+        json: String
+    ) async throws -> [String: Any] {
+        let responseData: Data = try await Task.detached(priority: .userInitiated) {
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            defer { Darwin.close(fd) }
+
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            let pathBytes = Array(socketPath.utf8)
+            withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                buf.initializeMemory(as: UInt8.self, repeating: 0)
+                for (index, byte) in pathBytes.enumerated() {
+                    buf[index] = byte
+                }
+            }
+
+            let connectRC = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard connectRC == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+
+            let requestData = Data((json + "\n").utf8)
+            requestData.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if n <= 0 { break }
+                    written += n
+                }
+            }
+
+            var data = Data()
+            var chunk = [UInt8](repeating: 0, count: 1024)
+            while true {
+                let n = chunk.withUnsafeMutableBytes { buf in
+                    Darwin.read(fd, buf.baseAddress, buf.count)
+                }
+                if n <= 0 { break }
+                data.append(contentsOf: chunk.prefix(n))
+                if data.contains(0x0A) { break }
+            }
+            return data
+        }.value
+
+        guard let object = try JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+            throw NSError(domain: "VaultAppModelTests", code: 1)
+        }
+        return object
     }
 }
