@@ -53,16 +53,36 @@ public enum EnvFilePatcher {
         rawSecret: String,
         format: EnvFileFormat
     ) -> String {
-        let escaped = escapeDoubleQuoted(rawSecret)
         switch format {
         case .dotenv:
+            if !rawSecret.utf8.contains(0x27) {
+                return "\(variable.rawValue)='\(rawSecret)'"
+            }
+            let escaped = escapeDotenvDoubleQuoted(rawSecret)
             return "\(variable.rawValue)=\"\(escaped)\""
         case .shellExport:
+            let escaped = escapeShellDoubleQuoted(rawSecret)
             return "export \(variable.rawValue)=\"\(escaped)\""
         }
     }
 
-    private static func escapeDoubleQuoted(_ value: String) -> String {
+    private static func escapeDotenvDoubleQuoted(_ value: String) -> String {
+        var escaped = String()
+        escaped.reserveCapacity(value.utf8.count + 8)
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\\":
+                escaped.append("\\\\")
+            case "\"":
+                escaped.append("\\\"")
+            default:
+                escaped.unicodeScalars.append(scalar)
+            }
+        }
+        return escaped
+    }
+
+    private static func escapeShellDoubleQuoted(_ value: String) -> String {
         var escaped = String()
         escaped.reserveCapacity(value.utf8.count + 8)
         for scalar in value.unicodeScalars {

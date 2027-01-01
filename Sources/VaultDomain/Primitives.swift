@@ -232,8 +232,10 @@ public struct KeyFingerprint: Hashable, Sendable, Codable, CustomStringConvertib
     public static func derive(from secret: SecretMaterial) -> KeyFingerprint {
         let chars = Array(secret.exposeUTF8())
         let masked: String
-        if chars.count >= 12 {
+        if chars.count >= 16 {
             masked = String(chars.prefix(4)) + "..." + String(chars.suffix(4))
+        } else if chars.count >= 12 {
+            masked = "••••" + String(chars.suffix(4))
         } else if chars.count >= 8 {
             masked = "••••" + String(chars.suffix(2))
         } else {

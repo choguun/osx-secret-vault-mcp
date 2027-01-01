@@ -29,7 +29,7 @@ final class EnvFilePatcherTests: XCTestCase {
 
         # OPENAI_API_KEY=commented-out
         OPENAI_API_KEY_BACKUP=keep-this
-        OPENAI_API_KEY="sk-new-secret-12345"
+        OPENAI_API_KEY='sk-new-secret-12345'
         DATABASE_URL=postgres://localhost/app
         """ + "\n"
 
@@ -70,7 +70,7 @@ final class EnvFilePatcherTests: XCTestCase {
             secret: secret,
             format: .dotenv
         )
-        XCTAssertEqual(fromEmpty, "OPENAI_API_KEY=\"sk-first-key\"\n")
+        XCTAssertEqual(fromEmpty, "OPENAI_API_KEY='sk-first-key'\n")
 
         let fromUnterminated = try EnvFilePatcher.patch(
             existingContent: "EXISTING=1",
@@ -83,23 +83,49 @@ final class EnvFilePatcherTests: XCTestCase {
 
     func testEscapesQuotesBackslashesDollarSignsAndBackticks() throws {
         let variable = try EnvVarName("API_KEY")
-        let secret = try SecretMaterial(#"a\b"c$HOME`id`"#)
+        let noSingleQuote = try SecretMaterial(#"a\b"c$HOME`id`"#)
 
-        let dotenv = try EnvFilePatcher.patch(
+        let dotenvSingleQuoted = try EnvFilePatcher.patch(
             existingContent: "",
             variable: variable,
-            secret: secret,
+            secret: noSingleQuote,
             format: .dotenv
         )
-        XCTAssertEqual(dotenv, #"API_KEY="a\\b\"c\$HOME\`id\`""# + "\n")
+        XCTAssertEqual(dotenvSingleQuoted, #"API_KEY='a\b"c$HOME`id`'"# + "\n")
+
+        let withSingleQuote = try SecretMaterial(#"it's\a"b$HOME`id`"#)
+        let dotenvDoubleQuoted = try EnvFilePatcher.patch(
+            existingContent: "",
+            variable: variable,
+            secret: withSingleQuote,
+            format: .dotenv
+        )
+        XCTAssertEqual(dotenvDoubleQuoted, #"API_KEY="it's\\a\"b$HOME`id`""# + "\n")
+
+        let withCombiningAfterSingleQuote = try SecretMaterial("a'\u{0301}b$HOME")
+        let dotenvCombining = try EnvFilePatcher.patch(
+            existingContent: "",
+            variable: variable,
+            secret: withCombiningAfterSingleQuote,
+            format: .dotenv
+        )
+        XCTAssertEqual(dotenvCombining, "API_KEY=\"a'\u{0301}b$HOME\"\n")
 
         let shellExport = try EnvFilePatcher.patch(
             existingContent: "",
             variable: variable,
-            secret: secret,
+            secret: noSingleQuote,
             format: .shellExport
         )
         XCTAssertEqual(shellExport, #"export API_KEY="a\\b\"c\$HOME\`id\`""# + "\n")
+
+        let shellExportWithSingleQuote = try EnvFilePatcher.patch(
+            existingContent: "",
+            variable: variable,
+            secret: withSingleQuote,
+            format: .shellExport
+        )
+        XCTAssertEqual(shellExportWithSingleQuote, #"export API_KEY="it's\\a\"b\$HOME\`id\`""# + "\n")
     }
 
     func testSwitchesBetweenDotenvAndShellExportFormatInPlace() throws {
@@ -120,7 +146,7 @@ final class EnvFilePatcherTests: XCTestCase {
             secret: secret,
             format: .dotenv
         )
-        XCTAssertEqual(backToDotenv, "API_KEY=\"sk-switched\"\n")
+        XCTAssertEqual(backToDotenv, "API_KEY='sk-switched'\n")
     }
 
     func testRejectsMultilineSecretsWithLFCRAndCRLF() throws {

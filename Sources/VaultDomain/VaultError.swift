@@ -36,6 +36,7 @@ public enum ApprovalDenialReason: Equatable, Hashable, Sendable, Codable {
 public enum VaultError: Error, Equatable, Sendable {
     case validation(ValidationError)
     case envPatch(EnvPatchError)
+    case duplicatePoolID(PoolID)
     case duplicatePoolSlug(PoolSlug)
     case duplicateEnvSyncTarget(
         filePath: AbsoluteFilePath,

@@ -108,29 +108,63 @@ public enum PoolStateMachine {
         var working = pool
         normalizeExpiredCooldowns(in: &working, at: now)
 
-        if let observedEpoch, observedEpoch < working.epoch {
-            return resolveNonMutatingDecision(
-                working: &working,
-                reportedKeyID: reportedKeyID,
-                isStaleEpoch: true,
-                at: now
-            )
-        }
-
         if working.activeKeyID != reportedKeyID {
-            return resolveNonMutatingDecision(
-                working: &working,
-                reportedKeyID: reportedKeyID,
-                isStaleEpoch: false,
-                at: now
-            )
+            let currentReadiness = readiness(of: working, at: now)
+            switch currentReadiness {
+            case .ready(let active, _, _):
+                if active.id != reportedKeyID {
+                    return resolveNonMutatingDecision(
+                        working: &working,
+                        readiness: currentReadiness,
+                        reportedKeyID: reportedKeyID,
+                        isStaleEpoch: false,
+                        at: now
+                    )
+                }
+                if let observedEpoch, observedEpoch < working.epoch {
+                    return resolveNonMutatingDecision(
+                        working: &working,
+                        readiness: currentReadiness,
+                        reportedKeyID: reportedKeyID,
+                        isStaleEpoch: true,
+                        at: now
+                    )
+                }
+            case .allExhausted, .allUnavailable, .empty:
+                return resolveNonMutatingDecision(
+                    working: &working,
+                    readiness: currentReadiness,
+                    reportedKeyID: reportedKeyID,
+                    isStaleEpoch: false,
+                    at: now
+                )
+            }
+        } else {
+            if let observedEpoch, observedEpoch < working.epoch {
+                return resolveNonMutatingDecision(
+                    working: &working,
+                    readiness: readiness(of: working, at: now),
+                    reportedKeyID: reportedKeyID,
+                    isStaleEpoch: true,
+                    at: now
+                )
+            }
+            if !isEligible(working.slots[reportedIndex], at: now) {
+                return resolveNonMutatingDecision(
+                    working: &working,
+                    readiness: readiness(of: working, at: now),
+                    reportedKeyID: reportedKeyID,
+                    isStaleEpoch: false,
+                    at: now
+                )
+            }
         }
 
         var reportedSlot = working.slots[reportedIndex]
         if reason.isPermanentByDefault {
             reportedSlot.availability = .exhausted(since: now, reason: reason)
-            reportedSlot.quotaHitCount += 1
-            reportedSlot.consecutiveStrikes += 1
+            reportedSlot.quotaHitCount = saturatingIncrement(reportedSlot.quotaHitCount)
+            reportedSlot.consecutiveStrikes = saturatingIncrement(reportedSlot.consecutiveStrikes)
             reportedSlot.lastExhaustedAt = now
         } else {
             let resolved = working.cooldownPolicy.resolveCooldownUntil(
@@ -146,7 +180,7 @@ public enum PoolStateMachine {
                 reason: reason,
                 strikes: resolved.nextStrikes
             )
-            reportedSlot.quotaHitCount += 1
+            reportedSlot.quotaHitCount = saturatingIncrement(reportedSlot.quotaHitCount)
             reportedSlot.consecutiveStrikes = resolved.nextStrikes
             reportedSlot.lastExhaustedAt = now
         }
@@ -211,7 +245,7 @@ public enum PoolStateMachine {
                 throw .keyNotFound(active.id)
             }
             let activeKeyChanged = (working.activeKeyID != active.id)
-            working.slots[activeIndex].readCount += 1
+            working.slots[activeIndex].readCount = saturatingIncrement(working.slots[activeIndex].readCount)
             working.slots[activeIndex].lastUsedAt = now
             if activeKeyChanged {
                 working.activeKeyID = active.id
@@ -234,6 +268,9 @@ public enum PoolStateMachine {
         let trimmedName = input.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             throw .validation(.emptyDisplayName)
+        }
+        if pools.contains(where: { $0.id == id }) {
+            throw .duplicatePoolID(id)
         }
         if pools.contains(where: { $0.slug == input.slug }) {
             throw .duplicatePoolSlug(input.slug)
@@ -387,7 +424,15 @@ public enum PoolStateMachine {
             working.slots[index].lastCooldownEndedAt = now
         }
         var activeKeyChanged = false
-        if !hasEligibleActiveKey(in: working, at: now) && isEligible(working.slots[index], at: now) {
+        if working.activeKeyID == keyID {
+            if isEligible(working.slots[index], at: now) {
+                working.slots[index].lastActivatedAt = now
+            } else {
+                promoteNextEligible(in: &working, afterIndex: index, at: now)
+            }
+            working.epoch = working.epoch.next
+            activeKeyChanged = true
+        } else if !hasEligibleActiveKey(in: working, at: now) && isEligible(working.slots[index], at: now) {
             working.activeKeyID = keyID
             working.slots[index].lastActivatedAt = now
             working.epoch = working.epoch.next
@@ -592,6 +637,12 @@ public enum PoolStateMachine {
         case .healthy:
             working.slots[index].consecutiveStrikes = 0
             working.updatedAt = now
+            if !hasEligibleActiveKey(in: working, at: now) {
+                working.activeKeyID = keyID
+                working.slots[index].lastActivatedAt = now
+                working.epoch = working.epoch.next
+                return (working, true)
+            }
             return (working, false)
         case .disabled, .missingFromKeychain:
             throw .keyNotEligible(keyID)
@@ -609,7 +660,18 @@ public enum PoolStateMachine {
         }
 
         normalizeExpiredCooldowns(in: &working, at: now)
-        working.slots[index].availability = .missingFromKeychain(detectedAt: now)
+        if case .missingFromKeychain = working.slots[index].availability {
+            if working.activeKeyID == keyID {
+                promoteNextEligible(in: &working, afterIndex: index, at: now)
+                working.epoch = working.epoch.next
+                working.updatedAt = now
+                return (working, true)
+            }
+            return (working, false)
+        }
+
+        let prior = working.slots[index].availability.logicalAvailability
+        working.slots[index].availability = .missingFromKeychain(detectedAt: now, prior: prior)
 
         if working.activeKeyID == keyID {
             promoteNextEligible(in: &working, afterIndex: index, at: now)
@@ -658,11 +720,18 @@ public enum PoolStateMachine {
                     if case .missingFromKeychain = pool.slots[index].availability {
                         continue
                     }
-                    pool.slots[index].availability = .missingFromKeychain(detectedAt: now)
+                    let prior = pool.slots[index].availability.logicalAvailability
+                    pool.slots[index].availability = .missingFromKeychain(detectedAt: now, prior: prior)
                     newlyMissing.append(keyID)
                     mutated = true
-                } else if case .missingFromKeychain = pool.slots[index].availability {
-                    pool.slots[index].availability = .healthy
+                } else if case .missingFromKeychain(_, let prior) = pool.slots[index].availability {
+                    switch prior {
+                    case .coolingDown(_, let until, _, _) where now >= until:
+                        pool.slots[index].availability = .healthy
+                        pool.slots[index].lastCooldownEndedAt = until
+                    default:
+                        pool.slots[index].availability = prior.keyAvailability
+                    }
                     restored.append(keyID)
                     mutated = true
                 }
@@ -703,12 +772,22 @@ public enum PoolStateMachine {
     }
 
     public static func validateAllPoolInvariants(_ pools: [SecretPool]) throws(VaultError) {
+        var seenPoolIDs: Set<PoolID> = []
         var seenSlugs: Set<PoolSlug> = []
+        var seenKeyIDs: Set<KeyID> = []
         var envOwners: [EnvSyncOwnershipKey: PoolSlug] = [:]
 
         for pool in pools {
+            guard seenPoolIDs.insert(pool.id).inserted else {
+                throw .duplicatePoolID(pool.id)
+            }
             guard seenSlugs.insert(pool.slug).inserted else {
                 throw .duplicatePoolSlug(pool.slug)
+            }
+            for slot in pool.slots {
+                guard seenKeyIDs.insert(slot.id).inserted else {
+                    throw .duplicateKeyID(slot.id)
+                }
             }
             for target in pool.envSyncTargets {
                 let key = target.ownershipKey
@@ -722,6 +801,10 @@ public enum PoolStateMachine {
                 envOwners[key] = pool.slug
             }
         }
+    }
+
+    private static func saturatingIncrement(_ value: Int) -> Int {
+        min(max(value, 0), Int.max - 1) + 1
     }
 
     @discardableResult
@@ -739,11 +822,12 @@ public enum PoolStateMachine {
 
     private static func resolveNonMutatingDecision(
         working: inout SecretPool,
+        readiness: PoolReadiness,
         reportedKeyID: KeyID,
         isStaleEpoch: Bool,
         at now: Date
     ) -> RotationDecision {
-        switch readiness(of: working, at: now) {
+        switch readiness {
         case .ready(let active, _, _):
             var activeKeyChanged = false
             if working.activeKeyID != active.id,

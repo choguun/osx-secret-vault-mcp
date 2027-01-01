@@ -126,8 +126,23 @@ final class DomainValidationTests: XCTestCase {
         let longKey = try SecretMaterial("sk-proj-1234567890abcd")
         XCTAssertEqual(KeyFingerprint.derive(from: longKey).maskedDisplay, "sk-p...abcd")
 
-        let mediumKey = try SecretMaterial("token12345")
-        XCTAssertEqual(KeyFingerprint.derive(from: mediumKey).maskedDisplay, "••••45")
+        let sixteenChars = try SecretMaterial("sk-1234567890abc")
+        XCTAssertEqual(KeyFingerprint.derive(from: sixteenChars).maskedDisplay, "sk-1...0abc")
+
+        let fifteenChars = try SecretMaterial("123456789012345")
+        XCTAssertEqual(KeyFingerprint.derive(from: fifteenChars).maskedDisplay, "••••2345")
+
+        let twelveChars = try SecretMaterial("123456789012")
+        XCTAssertEqual(KeyFingerprint.derive(from: twelveChars).maskedDisplay, "••••9012")
+
+        let elevenChars = try SecretMaterial("12345678901")
+        XCTAssertEqual(KeyFingerprint.derive(from: elevenChars).maskedDisplay, "••••01")
+
+        let eightChars = try SecretMaterial("12345678")
+        XCTAssertEqual(KeyFingerprint.derive(from: eightChars).maskedDisplay, "••••78")
+
+        let sevenChars = try SecretMaterial("1234567")
+        XCTAssertEqual(KeyFingerprint.derive(from: sevenChars).maskedDisplay, "••••")
 
         let shortKey = try SecretMaterial("abcd")
         XCTAssertEqual(KeyFingerprint.derive(from: shortKey).maskedDisplay, "••••")
@@ -224,7 +239,7 @@ final class DomainValidationTests: XCTestCase {
         )
         XCTAssertEqual(peer.grantKey, PeerGrantKey(pid: 4242, executablePath: "/usr/local/bin/claude"))
 
-        let (_, pool) = try PoolStateMachine.createPool(
+        let (_, initialPool) = try PoolStateMachine.createPool(
             in: [],
             input: CreatePoolInput(
                 slug: try PoolSlug("anthropic"),
@@ -233,6 +248,16 @@ final class DomainValidationTests: XCTestCase {
             ),
             at: now
         )
+        let missingSlot = KeySlot(
+            label: "Missing Disabled Key",
+            fingerprint: .derive(from: try SecretMaterial("sk-ant-1234567890abcd")),
+            availability: .missingFromKeychain(
+                detectedAt: now.addingTimeInterval(10),
+                prior: .disabled(since: now)
+            ),
+            createdAt: now
+        )
+        let pool = try PoolStateMachine.addKey(to: initialPool, slot: missingSlot, at: now).updatedPool
         let snapshot = VaultSnapshot(pools: [pool], evaluatedAt: now)
         XCTAssertEqual(snapshot.schemaVersion, 1)
 

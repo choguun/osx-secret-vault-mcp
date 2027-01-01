@@ -146,9 +146,17 @@ func measureTextWidth(_ text: String, font: CTFont) -> CGFloat {
     return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
 }
 
+func isFailureLine(_ text: String) -> Bool {
+    let upper = text.uppercased()
+    if upper.contains("FAIL:") || upper.contains("[FAIL]") || upper.contains("ERROR:") {
+        return true
+    }
+    return upper.split { !($0.isLetter || $0.isNumber || $0 == "_") }.contains("FAILED")
+}
+
 func lineColor(for text: String) -> CGColor {
     let upper = text.uppercased()
-    if upper.contains("FAIL") || upper.contains("ERROR:") {
+    if isFailureLine(text) {
         return makeColor(252, 165, 165)
     }
     if upper.contains("PASS") || text.hasPrefix("Test Case") && text.contains("passed") {

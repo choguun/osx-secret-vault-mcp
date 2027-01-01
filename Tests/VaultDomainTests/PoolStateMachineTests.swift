@@ -421,7 +421,10 @@ final class PoolStateMachineTests: XCTestCase {
             keyID: keys[1],
             at: baseTime
         ).updatedPool
-        XCTAssertEqual(pool.slots[1].availability, .missingFromKeychain(detectedAt: baseTime))
+        XCTAssertEqual(
+            pool.slots[1].availability,
+            .missingFromKeychain(detectedAt: baseTime, prior: .healthy)
+        )
 
         let orphanA = KeyID()
         let orphanB = KeyID()
@@ -441,7 +444,10 @@ final class PoolStateMachineTests: XCTestCase {
         XCTAssertTrue(report.hasFindings)
 
         XCTAssertEqual(updated.slots.count, 3)
-        XCTAssertEqual(updated.slots[0].availability, .missingFromKeychain(detectedAt: reconcileTime))
+        XCTAssertEqual(
+            updated.slots[0].availability,
+            .missingFromKeychain(detectedAt: reconcileTime, prior: .healthy)
+        )
         XCTAssertEqual(updated.slots[1].availability, .healthy)
         XCTAssertEqual(updated.slots[2].availability, .healthy)
         XCTAssertEqual(updated.activeKeyID, keys[1])
@@ -621,5 +627,428 @@ final class PoolStateMachineTests: XCTestCase {
             )
         )
         XCTAssertLessThan(medianMs, 0.050, "median rotation latency exceeded 0.050 ms budget")
+    }
+
+    func testParallelExhaustionReportsWithObservedEpochReturnAlreadyRotatedAndStaleAfterReset() throws {
+        let (pool, keys) = try makePool(keyCount: 3)
+        let initialEpoch = pool.epoch
+
+        let first = try PoolStateMachine.reportQuotaExhausted(
+            pool: pool,
+            reportedKeyID: keys[0],
+            observedEpoch: initialEpoch,
+            reason: .rateLimit429,
+            at: baseTime
+        )
+        XCTAssertTrue(first.activeKeyChanged)
+        XCTAssertEqual(
+            first.kind,
+            .rotated(previousKeyID: keys[0], newActiveKeyID: keys[1], newEpoch: initialEpoch.next)
+        )
+
+        let second = try PoolStateMachine.reportQuotaExhausted(
+            pool: first.updatedPool,
+            reportedKeyID: keys[0],
+            observedEpoch: initialEpoch,
+            reason: .rateLimit429,
+            at: baseTime.addingTimeInterval(1)
+        )
+        XCTAssertFalse(second.activeKeyChanged)
+        XCTAssertEqual(
+            second.kind,
+            .alreadyRotated(
+                reportedKeyID: keys[0],
+                currentActiveKeyID: keys[1],
+                currentEpoch: initialEpoch.next
+            )
+        )
+        XCTAssertEqual(second.updatedPool.activeKeyID, keys[1])
+        XCTAssertEqual(second.updatedPool.epoch, initialEpoch.next)
+        XCTAssertEqual(second.updatedPool.slots[1].availability, .healthy)
+        XCTAssertEqual(second.updatedPool.slots[2].availability, .healthy)
+
+        let reset = try PoolStateMachine.resetCooldown(
+            in: second.updatedPool,
+            keyID: keys[0],
+            at: baseTime.addingTimeInterval(5)
+        )
+        let reactivated = try PoolStateMachine.manualRotate(
+            in: reset.updatedPool,
+            targetKeyID: keys[0],
+            at: baseTime.addingTimeInterval(6)
+        )
+        XCTAssertEqual(reactivated.updatedPool.activeKeyID, keys[0])
+
+        let staleAfterReset = try PoolStateMachine.reportQuotaExhausted(
+            pool: reactivated.updatedPool,
+            reportedKeyID: keys[0],
+            observedEpoch: initialEpoch,
+            reason: .rateLimit429,
+            at: baseTime.addingTimeInterval(7)
+        )
+        XCTAssertFalse(staleAfterReset.activeKeyChanged)
+        XCTAssertEqual(
+            staleAfterReset.kind,
+            .staleEpoch(
+                reportedKeyID: keys[0],
+                activeKeyID: keys[0],
+                currentEpoch: reactivated.updatedPool.epoch
+            )
+        )
+        XCTAssertEqual(staleAfterReset.updatedPool.slots[0].availability, .healthy)
+        XCTAssertEqual(staleAfterReset.updatedPool.slots[0].quotaHitCount, 1)
+    }
+
+    func testLazilyRecoveredActiveKeyRejectsStaleEpochAndExhaustsCurrentEpoch() throws {
+        let (singlePool, keys) = try makePool(slug: "single-lazy", keyCount: 1)
+        let initialEpoch = singlePool.epoch
+
+        let exhausted = try PoolStateMachine.reportQuotaExhausted(
+            pool: singlePool,
+            reportedKeyID: keys[0],
+            observedEpoch: initialEpoch,
+            reason: .rateLimit429,
+            at: baseTime
+        )
+        XCTAssertNil(exhausted.updatedPool.activeKeyID)
+
+        let recoveryTime = baseTime.addingTimeInterval(60)
+        let staleAtRecovery = try PoolStateMachine.reportQuotaExhausted(
+            pool: exhausted.updatedPool,
+            reportedKeyID: keys[0],
+            observedEpoch: initialEpoch,
+            reason: .rateLimit429,
+            at: recoveryTime
+        )
+        XCTAssertEqual(
+            staleAtRecovery.kind,
+            .staleEpoch(
+                reportedKeyID: keys[0],
+                activeKeyID: keys[0],
+                currentEpoch: staleAtRecovery.updatedPool.epoch
+            )
+        )
+        XCTAssertEqual(staleAtRecovery.updatedPool.slots[0].availability, .healthy)
+        XCTAssertEqual(staleAtRecovery.updatedPool.slots[0].quotaHitCount, 1)
+
+        let freshExhaustion = try PoolStateMachine.reportQuotaExhausted(
+            pool: exhausted.updatedPool,
+            reportedKeyID: keys[0],
+            observedEpoch: nil,
+            reason: .rateLimit429,
+            at: recoveryTime
+        )
+        guard case .allExhausted(let reported, let nextRecoveryAt, let coolingCount) = freshExhaustion.kind else {
+            return XCTFail("expected allExhausted, got \(freshExhaustion.kind)")
+        }
+        XCTAssertEqual(reported, keys[0])
+        XCTAssertEqual(nextRecoveryAt, recoveryTime.addingTimeInterval(120))
+        XCTAssertEqual(coolingCount, 1)
+        XCTAssertEqual(freshExhaustion.updatedPool.slots[0].quotaHitCount, 2)
+    }
+
+    func testReconcilePreservesDisabledExhaustedAndCoolingDownAcrossMissingKeychain() throws {
+        var (pool, keys) = try makePool(slug: "reconcile-prior", keyCount: 4)
+        let t1 = baseTime.addingTimeInterval(10)
+        let t2 = baseTime.addingTimeInterval(20)
+        let t3 = baseTime.addingTimeInterval(30)
+
+        pool = try PoolStateMachine.setKeyDisabled(in: pool, keyID: keys[1], disabled: true, at: t1).updatedPool
+        pool = try PoolStateMachine.manualRotate(in: pool, targetKeyID: keys[2], at: t2).updatedPool
+        pool = try PoolStateMachine.reportQuotaExhausted(
+            pool: pool,
+            reportedKeyID: keys[2],
+            reason: .invalidAuth401,
+            at: t2
+        ).updatedPool
+        pool = try PoolStateMachine.manualRotate(in: pool, targetKeyID: keys[3], at: t3).updatedPool
+        pool = try PoolStateMachine.reportQuotaExhausted(
+            pool: pool,
+            reportedKeyID: keys[3],
+            reason: .rateLimit429,
+            at: t3
+        ).updatedPool
+        XCTAssertEqual(pool.activeKeyID, keys[0])
+
+        let vanishedAt = baseTime.addingTimeInterval(40)
+        let (afterVanish, vanishReport) = PoolStateMachine.reconcile(
+            pools: [pool],
+            existingKeychainIDs: [],
+            at: vanishedAt
+        )
+        let missingPool = try XCTUnwrap(afterVanish.first)
+        XCTAssertEqual(vanishReport.newlyMissingKeys, keys)
+        XCTAssertNil(missingPool.activeKeyID)
+        XCTAssertEqual(
+            missingPool.slots[0].availability,
+            .missingFromKeychain(detectedAt: vanishedAt, prior: .healthy)
+        )
+        XCTAssertEqual(
+            missingPool.slots[1].availability,
+            .missingFromKeychain(detectedAt: vanishedAt, prior: .disabled(since: t1))
+        )
+        XCTAssertEqual(
+            missingPool.slots[2].availability,
+            .missingFromKeychain(detectedAt: vanishedAt, prior: .exhausted(since: t2, reason: .invalidAuth401))
+        )
+        XCTAssertEqual(
+            missingPool.slots[3].availability,
+            .missingFromKeychain(
+                detectedAt: vanishedAt,
+                prior: .coolingDown(
+                    since: t3,
+                    until: t3.addingTimeInterval(60),
+                    reason: .rateLimit429,
+                    strikes: 1
+                )
+            )
+        )
+
+        let repeatMark = PoolStateMachine.markMissingFromKeychain(
+            in: missingPool,
+            keyID: keys[1],
+            at: baseTime.addingTimeInterval(45)
+        )
+        XCTAssertFalse(repeatMark.activeKeyChanged)
+        XCTAssertEqual(
+            repeatMark.updatedPool.slots[1].availability,
+            .missingFromKeychain(detectedAt: vanishedAt, prior: .disabled(since: t1))
+        )
+
+        let reappearDisabledAndExhaustedAt = baseTime.addingTimeInterval(50)
+        let (afterPartialRestore, partialReport) = PoolStateMachine.reconcile(
+            pools: [missingPool],
+            existingKeychainIDs: [keys[1], keys[2]],
+            at: reappearDisabledAndExhaustedAt
+        )
+        let partialPool = try XCTUnwrap(afterPartialRestore.first)
+        XCTAssertEqual(partialReport.restoredKeys, [keys[1], keys[2]])
+        XCTAssertEqual(partialPool.slots[1].availability, .disabled(since: t1))
+        XCTAssertEqual(partialPool.slots[2].availability, .exhausted(since: t2, reason: .invalidAuth401))
+        XCTAssertNil(partialPool.activeKeyID)
+        XCTAssertEqual(PoolStateMachine.readiness(of: partialPool, at: reappearDisabledAndExhaustedAt), .allUnavailable)
+        XCTAssertThrowsError(
+            try PoolStateMachine.resolveActiveForRead(pool: partialPool, at: reappearDisabledAndExhaustedAt)
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .poolAllUnavailable(partialPool.slug))
+        }
+
+        let reappearCoolingActiveAt = baseTime.addingTimeInterval(60)
+        let (afterActiveCooldownRestore, _) = PoolStateMachine.reconcile(
+            pools: [partialPool],
+            existingKeychainIDs: [keys[1], keys[2], keys[3]],
+            at: reappearCoolingActiveAt
+        )
+        let coolingRestoredPool = try XCTUnwrap(afterActiveCooldownRestore.first)
+        XCTAssertEqual(
+            coolingRestoredPool.slots[3].availability,
+            .coolingDown(
+                since: t3,
+                until: t3.addingTimeInterval(60),
+                reason: .rateLimit429,
+                strikes: 1
+            )
+        )
+        XCTAssertNil(coolingRestoredPool.activeKeyID)
+
+        let reappearAfterCooldownExpiryAt = t3.addingTimeInterval(60)
+        let (afterExpiredCooldownRestore, _) = PoolStateMachine.reconcile(
+            pools: [missingPool],
+            existingKeychainIDs: [keys[1], keys[2], keys[3]],
+            at: reappearAfterCooldownExpiryAt
+        )
+        let expiredCooldownPool = try XCTUnwrap(afterExpiredCooldownRestore.first)
+        XCTAssertEqual(expiredCooldownPool.slots[1].availability, .disabled(since: t1))
+        XCTAssertEqual(expiredCooldownPool.slots[2].availability, .exhausted(since: t2, reason: .invalidAuth401))
+        XCTAssertEqual(expiredCooldownPool.slots[3].availability, .healthy)
+        XCTAssertEqual(expiredCooldownPool.slots[3].lastCooldownEndedAt, t3.addingTimeInterval(60))
+        XCTAssertEqual(expiredCooldownPool.activeKeyID, keys[3])
+
+        let reappearHealthyAt = baseTime.addingTimeInterval(55)
+        let (afterHealthyRestore, healthyReport) = PoolStateMachine.reconcile(
+            pools: [partialPool],
+            existingKeychainIDs: [keys[0], keys[1], keys[2]],
+            at: reappearHealthyAt
+        )
+        let healthyPool = try XCTUnwrap(afterHealthyRestore.first)
+        XCTAssertEqual(healthyReport.restoredKeys, [keys[0]])
+        XCTAssertEqual(healthyPool.slots[0].availability, .healthy)
+        XCTAssertEqual(healthyPool.slots[1].availability, .disabled(since: t1))
+        XCTAssertEqual(healthyPool.slots[2].availability, .exhausted(since: t2, reason: .invalidAuth401))
+        XCTAssertEqual(healthyPool.activeKeyID, keys[0])
+    }
+
+    func testReplaceKeyFingerprintOnActiveKeyBumpsEpochAndRejectsStaleExhaustion() throws {
+        let (pool, keys) = try makePool(keyCount: 2)
+        let initialEpoch = pool.epoch
+        XCTAssertEqual(pool.activeKeyID, keys[0])
+
+        let newFingerprint = KeyFingerprint.derive(from: try SecretMaterial("sk-brand-new-secret-9876543210"))
+        let replaced = try PoolStateMachine.replaceKeyFingerprint(
+            in: pool,
+            keyID: keys[0],
+            fingerprint: newFingerprint,
+            at: baseTime.addingTimeInterval(5)
+        )
+        XCTAssertTrue(replaced.activeKeyChanged)
+        XCTAssertEqual(replaced.updatedPool.activeKeyID, keys[0])
+        XCTAssertEqual(replaced.updatedPool.epoch, initialEpoch.next)
+        XCTAssertEqual(replaced.updatedPool.slots[0].fingerprint, newFingerprint)
+        XCTAssertEqual(replaced.updatedPool.slots[0].lastActivatedAt, baseTime.addingTimeInterval(5))
+
+        let staleReport = try PoolStateMachine.reportQuotaExhausted(
+            pool: replaced.updatedPool,
+            reportedKeyID: keys[0],
+            observedEpoch: initialEpoch,
+            reason: .invalidAuth401,
+            at: baseTime.addingTimeInterval(6)
+        )
+        XCTAssertFalse(staleReport.activeKeyChanged)
+        XCTAssertEqual(
+            staleReport.kind,
+            .staleEpoch(
+                reportedKeyID: keys[0],
+                activeKeyID: keys[0],
+                currentEpoch: initialEpoch.next
+            )
+        )
+        XCTAssertEqual(staleReport.updatedPool.activeKeyID, keys[0])
+        XCTAssertEqual(staleReport.updatedPool.slots[0].availability, .healthy)
+        XCTAssertEqual(staleReport.updatedPool.slots[0].quotaHitCount, 0)
+
+        let inactiveReplaced = try PoolStateMachine.replaceKeyFingerprint(
+            in: replaced.updatedPool,
+            keyID: keys[1],
+            fingerprint: KeyFingerprint.derive(from: try SecretMaterial("sk-backup-replacement-12345678")),
+            at: baseTime.addingTimeInterval(7)
+        )
+        XCTAssertFalse(inactiveReplaced.activeKeyChanged)
+        XCTAssertEqual(inactiveReplaced.updatedPool.epoch, initialEpoch.next)
+    }
+
+    func testResetCooldownAtOrAfterExpiryPromotesSingleKeyCleanly() throws {
+        let (singlePool, keys) = try makePool(slug: "single-reset", keyCount: 1)
+        let exhausted = try PoolStateMachine.reportQuotaExhausted(
+            pool: singlePool,
+            reportedKeyID: keys[0],
+            reason: .rateLimit429,
+            at: baseTime
+        )
+        XCTAssertNil(exhausted.updatedPool.activeKeyID)
+
+        let expiryTime = baseTime.addingTimeInterval(60)
+        let reset = try PoolStateMachine.resetCooldown(
+            in: exhausted.updatedPool,
+            keyID: keys[0],
+            at: expiryTime
+        )
+        XCTAssertTrue(reset.activeKeyChanged)
+        XCTAssertEqual(reset.updatedPool.activeKeyID, keys[0])
+        XCTAssertEqual(reset.updatedPool.epoch, exhausted.updatedPool.epoch.next)
+        XCTAssertEqual(reset.updatedPool.slots[0].availability, .healthy)
+        XCTAssertEqual(reset.updatedPool.slots[0].consecutiveStrikes, 0)
+        XCTAssertEqual(reset.updatedPool.slots[0].lastActivatedAt, expiryTime)
+    }
+
+    func testDuplicatePoolIDDuplicateKeyIDAndSaturatingCounterIncrements() throws {
+        let sharedPoolID = PoolID()
+        let (pools1, poolA) = try PoolStateMachine.createPool(
+            in: [],
+            id: sharedPoolID,
+            input: CreatePoolInput(
+                slug: try PoolSlug("pool-a"),
+                displayName: "Pool A",
+                accessPolicy: .autoApprove
+            ),
+            at: baseTime
+        )
+
+        XCTAssertThrowsError(
+            try PoolStateMachine.createPool(
+                in: pools1,
+                id: sharedPoolID,
+                input: CreatePoolInput(
+                    slug: try PoolSlug("pool-b"),
+                    displayName: "Pool B",
+                    accessPolicy: .autoApprove
+                ),
+                at: baseTime
+            )
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .duplicatePoolID(sharedPoolID))
+        }
+
+        let dupIDPool = SecretPool(
+            id: sharedPoolID,
+            slug: try PoolSlug("pool-b"),
+            displayName: "Pool B",
+            accessPolicy: .autoApprove,
+            createdAt: baseTime,
+            updatedAt: baseTime
+        )
+        XCTAssertThrowsError(
+            try PoolStateMachine.validateAllPoolInvariants([poolA, dupIDPool])
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .duplicatePoolID(sharedPoolID))
+        }
+
+        let sharedKeyID = KeyID()
+        let fingerprint = KeyFingerprint.derive(from: try SecretMaterial("sk-duplicate-check-12345678"))
+        let slotA = KeySlot(id: sharedKeyID, label: "Key A", fingerprint: fingerprint, createdAt: baseTime)
+        let slotB = KeySlot(id: sharedKeyID, label: "Key B", fingerprint: fingerprint, createdAt: baseTime)
+
+        var poolWithIntraDup = poolA
+        poolWithIntraDup.slots = [slotA, slotB]
+        XCTAssertThrowsError(
+            try PoolStateMachine.validateAllPoolInvariants([poolWithIntraDup])
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .duplicateKeyID(sharedKeyID))
+        }
+
+        let poolWithKeyA = try PoolStateMachine.addKey(to: poolA, slot: slotA, at: baseTime).updatedPool
+        let (_, emptyPoolB) = try PoolStateMachine.createPool(
+            in: [poolWithKeyA],
+            input: CreatePoolInput(
+                slug: try PoolSlug("pool-b"),
+                displayName: "Pool B",
+                accessPolicy: .autoApprove
+            ),
+            at: baseTime
+        )
+        let poolWithKeyB = try PoolStateMachine.addKey(to: emptyPoolB, slot: slotB, at: baseTime).updatedPool
+        XCTAssertThrowsError(
+            try PoolStateMachine.validateAllPoolInvariants([poolWithKeyA, poolWithKeyB])
+        ) { error in
+            XCTAssertEqual(error as? VaultError, .duplicateKeyID(sharedKeyID))
+        }
+
+        var (maxPool, maxKeys) = try makePool(slug: "saturate-pool", keyCount: 2)
+        maxPool.slots[0].quotaHitCount = Int.max
+        maxPool.slots[0].consecutiveStrikes = Int.max
+        maxPool.slots[0].readCount = Int.max
+
+        let readAtMax = try PoolStateMachine.resolveActiveForRead(pool: maxPool, at: baseTime)
+        XCTAssertEqual(readAtMax.activeSlot.readCount, Int.max)
+
+        let cooldownAtMax = try PoolStateMachine.reportQuotaExhausted(
+            pool: readAtMax.updatedPool,
+            reportedKeyID: maxKeys[0],
+            reason: .rateLimit429,
+            at: baseTime
+        )
+        XCTAssertEqual(cooldownAtMax.updatedPool.slots[0].quotaHitCount, Int.max)
+        XCTAssertEqual(cooldownAtMax.updatedPool.slots[0].consecutiveStrikes, Int.max)
+
+        var permPool = maxPool
+        permPool.slots[0].quotaHitCount = Int.max
+        permPool.slots[0].consecutiveStrikes = Int.max
+        let permanentAtMax = try PoolStateMachine.reportQuotaExhausted(
+            pool: permPool,
+            reportedKeyID: maxKeys[0],
+            reason: .invalidAuth401,
+            at: baseTime
+        )
+        XCTAssertEqual(permanentAtMax.updatedPool.slots[0].quotaHitCount, Int.max)
+        XCTAssertEqual(permanentAtMax.updatedPool.slots[0].consecutiveStrikes, Int.max)
     }
 }

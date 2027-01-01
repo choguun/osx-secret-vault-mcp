@@ -135,7 +135,10 @@ public struct CooldownPolicy: Equatable, Hashable, Sendable, Codable {
             resolvedSeconds = TimeInterval(backoff)
         }
 
-        return (until: now.addingTimeInterval(resolvedSeconds), nextStrikes: effectiveStrikes + 1)
+        return (
+            until: now.addingTimeInterval(resolvedSeconds),
+            nextStrikes: min(effectiveStrikes, Int.max - 1) + 1
+        )
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -172,12 +175,47 @@ public struct CooldownPolicy: Equatable, Hashable, Sendable, Codable {
     }
 }
 
+public enum LogicalKeyAvailability: Equatable, Hashable, Sendable, Codable {
+    case healthy
+    case coolingDown(since: Date, until: Date, reason: ExhaustionReason, strikes: Int)
+    case exhausted(since: Date, reason: ExhaustionReason)
+    case disabled(since: Date)
+
+    public var keyAvailability: KeyAvailability {
+        switch self {
+        case .healthy:
+            return .healthy
+        case .coolingDown(let since, let until, let reason, let strikes):
+            return .coolingDown(since: since, until: until, reason: reason, strikes: strikes)
+        case .exhausted(let since, let reason):
+            return .exhausted(since: since, reason: reason)
+        case .disabled(let since):
+            return .disabled(since: since)
+        }
+    }
+}
+
 public enum KeyAvailability: Equatable, Hashable, Sendable, Codable {
     case healthy
     case coolingDown(since: Date, until: Date, reason: ExhaustionReason, strikes: Int)
     case exhausted(since: Date, reason: ExhaustionReason)
     case disabled(since: Date)
-    case missingFromKeychain(detectedAt: Date)
+    case missingFromKeychain(detectedAt: Date, prior: LogicalKeyAvailability)
+
+    public var logicalAvailability: LogicalKeyAvailability {
+        switch self {
+        case .healthy:
+            return .healthy
+        case .coolingDown(let since, let until, let reason, let strikes):
+            return .coolingDown(since: since, until: until, reason: reason, strikes: strikes)
+        case .exhausted(let since, let reason):
+            return .exhausted(since: since, reason: reason)
+        case .disabled(let since):
+            return .disabled(since: since)
+        case .missingFromKeychain(_, let prior):
+            return prior
+        }
+    }
 }
 
 public enum EnvFileFormat: String, Equatable, Hashable, Sendable, Codable, CaseIterable {
