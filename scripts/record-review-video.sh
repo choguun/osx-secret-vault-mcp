@@ -18,7 +18,7 @@ if [[ ! -d "$FRAMES_DIR" ]]; then
     exit 1
 fi
 
-if ! awk -v d="$SECONDS_PER_FRAME" -v f="$FADE_DURATION" 'BEGIN { exit !(d ~ /^[0-9]+([.][0-9]+)?$/ && d > f + 0.15) }'; then
+if ! LC_ALL=C awk -v d="$SECONDS_PER_FRAME" -v f="$FADE_DURATION" 'BEGIN { exit !(d ~ /^[0-9]+([.][0-9]+)?$/ && d > f + 0.15) }'; then
     echo "error: seconds-per-frame must be a number greater than 0.5 (got: $SECONDS_PER_FRAME)" >&2
     exit 2
 fi
@@ -26,14 +26,14 @@ fi
 FFMPEG=""
 if command -v ffmpeg >/dev/null 2>&1; then
     FFMPEG="$(command -v ffmpeg)"
-elif [[ -x /Users/choguun/.local/bin/ffmpeg ]]; then
-    FFMPEG="/Users/choguun/.local/bin/ffmpeg"
+elif [[ -x "$HOME/.local/bin/ffmpeg" ]]; then
+    FFMPEG="$HOME/.local/bin/ffmpeg"
 elif [[ -x /opt/homebrew/bin/ffmpeg ]]; then
     FFMPEG="/opt/homebrew/bin/ffmpeg"
 elif [[ -x /usr/local/bin/ffmpeg ]]; then
     FFMPEG="/usr/local/bin/ffmpeg"
 else
-    echo "error: ffmpeg not found on PATH or in /Users/choguun/.local/bin/ffmpeg" >&2
+    echo "error: ffmpeg not found on PATH or in $HOME/.local/bin/ffmpeg" >&2
     exit 1
 fi
 
@@ -65,7 +65,7 @@ if [[ "$FRAME_COUNT" -eq 1 ]]; then
 else
     PREV_LABEL="[v0]"
     for ((i = 1; i < FRAME_COUNT; i++)); do
-        OFFSET="$(awk -v idx="$i" -v dur="$SECONDS_PER_FRAME" -v fade="$FADE_DURATION" 'BEGIN { printf "%.3f", idx * (dur - fade) }')"
+        OFFSET="$(LC_ALL=C awk -v idx="$i" -v dur="$SECONDS_PER_FRAME" -v fade="$FADE_DURATION" 'BEGIN { printf "%.3f", idx * (dur - fade) }')"
         OUT_LABEL="[x${i}]"
         FILTER_PARTS+=("${PREV_LABEL}[v${i}]xfade=transition=fade:duration=${FADE_DURATION}:offset=${OFFSET}${OUT_LABEL}")
         PREV_LABEL="$OUT_LABEL"

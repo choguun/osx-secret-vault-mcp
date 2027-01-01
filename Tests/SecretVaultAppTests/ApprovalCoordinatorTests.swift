@@ -79,7 +79,7 @@ final class ApprovalCoordinatorTests: XCTestCase {
         model: VaultAppModel,
         serviceName: String,
         tempDir: URL,
-        cleanup: () -> Void
+        cleanup: @MainActor () -> Void
     ) {
         let runID = UUID().uuidString.lowercased()
         let tempDir = FileManager.default.temporaryDirectory
@@ -110,6 +110,12 @@ final class ApprovalCoordinatorTests: XCTestCase {
             }
         }
         let modelBox = ModelBox()
+        let eventRelay = ApprovalEventRelay { [weak coordinator] event in
+            coordinator?.handlePromptEvent(event)
+            if case .sessionsChanged(let sessions) = event {
+                modelBox.get()?.applyActiveSessions(sessions)
+            }
+        }
 
         let vault = try await Vault.live(
             appSupportDirectory: tempDir,
@@ -117,14 +123,7 @@ final class ApprovalCoordinatorTests: XCTestCase {
             approvalConfirmHandler: coordinator.makeConfirmHandler(),
             biometricEnabled: false,
             promptTimeout: promptTimeout,
-            onApprovalEvent: { [weak coordinator] event in
-                Task { @MainActor in
-                    coordinator?.handlePromptEvent(event)
-                    if case .sessionsChanged(let sessions) = event {
-                        modelBox.get()?.applyActiveSessions(sessions)
-                    }
-                }
-            }
+            onApprovalEvent: eventRelay.makeCallback()
         )
 
         let bridgePath = try AbsoluteFilePath("/Applications/SecretVault.app/Contents/MacOS/secret-vault-mcp")
@@ -136,7 +135,8 @@ final class ApprovalCoordinatorTests: XCTestCase {
         modelBox.set(model)
         await model.refreshFromVault()
 
-        let cleanup: () -> Void = {
+        let cleanup: @MainActor () -> Void = {
+            eventRelay.stop()
             try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
             try? FileManager.default.removeItem(at: tempDir)
         }
@@ -459,5 +459,128 @@ final class ApprovalCoordinatorTests: XCTestCase {
         )
         XCTAssertFalse(testDriverParsed.effectiveBiometricEnabled)
         XCTAssertEqual(testDriverParsed.effectiveApprovalTimeoutSeconds, 2)
+
+        let clampedOverflow = LaunchOptions.parse(
+            arguments: [
+                "--test-driver-socket", "/tmp/sv-driver.sock",
+                "--approval-timeout-seconds", "1e300",
+            ],
+            environment: [:]
+        )
+        XCTAssertEqual(clampedOverflow.effectiveApprovalTimeoutSeconds, LaunchOptions.maxApprovalTimeoutSeconds)
+
+        let nonFiniteTimeout = LaunchOptions.parse(
+            arguments: [
+                "--test-driver-socket", "/tmp/sv-driver.sock",
+                "--approval-timeout-seconds", "inf",
+            ],
+            environment: [:]
+        )
+        XCTAssertEqual(nonFiniteTimeout.effectiveApprovalTimeoutSeconds, LaunchOptions.defaultApprovalTimeoutSeconds)
+
+        let nonPositiveTimeout = LaunchOptions.parse(
+            arguments: [
+                "--test-driver-socket", "/tmp/sv-driver.sock",
+                "--approval-timeout-seconds", "0",
+            ],
+            environment: [:]
+        )
+        XCTAssertEqual(nonPositiveTimeout.effectiveApprovalTimeoutSeconds, LaunchOptions.defaultApprovalTimeoutSeconds)
+    }
+
+    func testResolvePromptRejectsStalePromptIDAfterNextPromptPromotes() async throws {
+        let coordinator = ApprovalCoordinator(promptTimeoutSeconds: 30, isTouchIDSimulated: true)
+        defer { coordinator.cancelAll() }
+
+        let reqA = try makeRequest(
+            slug: "pool-a",
+            displayName: "Pool A",
+            policy: .requireApprovalEachTime,
+            peer: makePeer(pid: 8101, path: "/usr/local/bin/claude", displayName: "Claude")
+        )
+        let reqB = try makeRequest(
+            slug: "pool-b",
+            displayName: "Pool B",
+            policy: .requireApprovalEachTime,
+            peer: makePeer(pid: 8102, path: "/usr/local/bin/codex", displayName: "Codex")
+        )
+
+        let taskA = Task { await coordinator.requestConfirmation(reqA) }
+        let shownA = await waitUntil { coordinator.activePrompt?.id == reqA.id }
+        XCTAssertTrue(shownA)
+
+        let taskB = Task { await coordinator.requestConfirmation(reqB) }
+        let queuedB = await waitUntil { coordinator.queuedCount == 1 }
+        XCTAssertTrue(queuedB)
+
+        XCTAssertFalse(coordinator.resolvePrompt(id: reqB.id, with: .approveOnce))
+        XCTAssertEqual(coordinator.activePrompt?.id, reqA.id)
+        XCTAssertEqual(coordinator.queuedCount, 1)
+
+        coordinator.handlePromptFinished(id: reqA.id)
+        let decisionA = await taskA.value
+        XCTAssertEqual(decisionA, .deny(.timedOut))
+
+        let promotedB = await waitUntil { coordinator.activePrompt?.id == reqB.id }
+        XCTAssertTrue(promotedB)
+        XCTAssertEqual(coordinator.queuedCount, 0)
+
+        XCTAssertFalse(coordinator.resolvePrompt(id: reqA.id, with: .approveOnce))
+        XCTAssertEqual(coordinator.activePrompt?.id, reqB.id)
+        XCTAssertEqual(coordinator.totalPendingCount, 1)
+
+        XCTAssertTrue(coordinator.resolvePrompt(id: reqB.id, with: .deny(.userRejected)))
+        let decisionB = await taskB.value
+        XCTAssertEqual(decisionB, .deny(.userRejected))
+        XCTAssertNil(coordinator.activePrompt)
+        XCTAssertEqual(coordinator.totalPendingCount, 0)
+    }
+
+    func testApprovalEventRelayDeliversEventsStrictlyInFIFOOrder() async throws {
+        var observed: [ApprovalPromptEvent] = []
+        let relay = ApprovalEventRelay { event in
+            observed.append(event)
+        }
+        defer { relay.stop() }
+
+        let callback = relay.makeCallback()
+        let poolID = PoolID()
+        let slug = try PoolSlug("fifo-pool")
+        let expectedIDs = (0..<40).map { _ in UUID() }
+        var expectedEvents: [ApprovalPromptEvent] = []
+        expectedEvents.reserveCapacity(expectedIDs.count + 2)
+
+        for id in expectedIDs {
+            expectedEvents.append(.promptFinished(id: id))
+        }
+        let session = ActiveApprovalSession(
+            poolID: poolID,
+            poolSlug: slug,
+            grantKey: PeerGrantKey(
+                pid: 9001,
+                executablePath: "/usr/local/bin/claude"
+            ),
+            agentDisplayName: "Claude",
+            grantedAt: Date(),
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        expectedEvents.append(.sessionsChanged([session]))
+        expectedEvents.append(.sessionsChanged([]))
+
+        let eventsToSend = expectedEvents
+        await Task.detached {
+            for event in eventsToSend {
+                callback(event)
+            }
+        }.value
+
+        let drained = await waitUntil { observed.count == eventsToSend.count }
+        XCTAssertTrue(drained)
+        XCTAssertEqual(observed, eventsToSend)
+
+        relay.stop()
+        callback(.promptFinished(id: UUID()))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(observed.count, eventsToSend.count)
     }
 }

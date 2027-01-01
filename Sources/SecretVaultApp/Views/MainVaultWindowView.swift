@@ -29,7 +29,7 @@ public struct MainVaultWindowView: View {
                     item: activePrompt,
                     totalPendingCount: model.approvalCoordinator.totalPendingCount
                 ) { decision in
-                    model.approvalCoordinator.resolveActive(with: decision)
+                    model.approvalCoordinator.resolvePrompt(id: activePrompt.id, with: decision)
                 }
                 .id(activePrompt.id)
                 .padding(24)

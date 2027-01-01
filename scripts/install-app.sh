@@ -43,13 +43,12 @@ EOF
     esac
 done
 
-if [[ "$DEST_DIR" == "/" ]]; then
+mkdir -p "$DEST_DIR"
+DEST_DIR="$(cd "$DEST_DIR" && pwd -P)"
+if [[ -z "${DEST_DIR//\//}" ]]; then
     echo "error: refusing root install destination" >&2
     exit 2
 fi
-
-mkdir -p "$DEST_DIR"
-DEST_DIR="$(cd "$DEST_DIR" && pwd)"
 TARGET_APP="$DEST_DIR/SecretVault.app"
 
 BUILD_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/secretvault-install-build.XXXXXX")"
@@ -68,12 +67,12 @@ rm -rf "$DEST_STAGING" "$DEST_BACKUP"
 ditto "$STAGED_APP" "$DEST_STAGING"
 codesign --verify --deep --strict "$DEST_STAGING"
 
-if [[ -e "$TARGET_APP" ]]; then
+if [[ -e "$TARGET_APP" || -L "$TARGET_APP" ]]; then
     mv "$TARGET_APP" "$DEST_BACKUP"
 fi
 
 if ! mv "$DEST_STAGING" "$TARGET_APP"; then
-    if [[ -e "$DEST_BACKUP" ]]; then
+    if [[ -e "$DEST_BACKUP" || -L "$DEST_BACKUP" ]]; then
         mv "$DEST_BACKUP" "$TARGET_APP" || true
     fi
     echo "error: failed to install $TARGET_APP" >&2

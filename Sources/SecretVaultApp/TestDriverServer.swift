@@ -897,6 +897,19 @@ internal final class TestDriverServer: @unchecked Sendable {
         guard let decisionRaw = payload["decision"] as? String else {
             return ["ok": false, "error": "Missing 'decision' for resolve_approval"]
         }
+
+        let requestedPromptID: UUID?
+        if let rawPromptID = payload["prompt_id"], !(rawPromptID is NSNull) {
+            guard let promptIDString = rawPromptID as? String,
+                  let parsedID = UUID(uuidString: promptIDString)
+            else {
+                return ["ok": false, "error": "Invalid 'prompt_id' for resolve_approval"]
+            }
+            requestedPromptID = parsedID
+        } else {
+            requestedPromptID = nil
+        }
+
         guard let active = appModel.approvalCoordinator.activePrompt else {
             return ["ok": false, "error": "No active approval prompt"]
         }
@@ -908,7 +921,7 @@ internal final class TestDriverServer: @unchecked Sendable {
         case "approve_once":
             decision = .approveOnce
         case "approve_session":
-            guard active.allowsSessionApproval else {
+            if (requestedPromptID == nil || requestedPromptID == active.id) && !active.allowsSessionApproval {
                 return ["ok": false, "error": "Active approval prompt does not allow session grants"]
             }
             decision = .approveForSession
@@ -916,8 +929,16 @@ internal final class TestDriverServer: @unchecked Sendable {
             return ["ok": false, "error": "Invalid decision '\(decisionRaw)'"]
         }
 
-        let resolved = appModel.approvalCoordinator.resolveActive(with: decision)
+        let resolved: Bool
+        if let requestedPromptID {
+            resolved = appModel.approvalCoordinator.resolvePrompt(id: requestedPromptID, with: decision)
+        } else {
+            resolved = appModel.approvalCoordinator.resolveActive(with: decision)
+        }
         guard resolved else {
+            if let requestedPromptID {
+                return ["ok": false, "error": "Approval prompt '\(requestedPromptID.uuidString)' is not active"]
+            }
             return ["ok": false, "error": "Active approval prompt was already dismissed"]
         }
 
@@ -928,7 +949,7 @@ internal final class TestDriverServer: @unchecked Sendable {
 
         return [
             "ok": true,
-            "resolved_id": active.id.uuidString,
+            "resolved_id": (requestedPromptID ?? active.id).uuidString,
             "decision": decisionRaw,
             "remaining_queue_count": appModel.approvalCoordinator.queuedCount,
             "active_session_count": appModel.activeSessions.count,

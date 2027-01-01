@@ -123,7 +123,7 @@ public final class ApprovalCoordinator {
     private var activeEntry: PendingEntry?
     private var queue: [PendingEntry] = []
     private var completedIDs = BoundedUUIDSet()
-    private var earlyDismissed = BoundedDismissalMap()
+    private var pendingDismissalsBeforeEnqueue = BoundedDismissalMap()
     private var isShutDown = false
 
     public init(
@@ -178,6 +178,14 @@ public final class ApprovalCoordinator {
     @discardableResult
     public func resolveActive(with decision: ApprovalConfirmationDecision) -> Bool {
         guard let current = activeEntry else {
+            return false
+        }
+        return resolvePrompt(id: current.item.id, with: decision)
+    }
+
+    @discardableResult
+    public func resolvePrompt(id: UUID, with decision: ApprovalConfirmationDecision) -> Bool {
+        guard let current = activeEntry, current.item.id == id else {
             return false
         }
 
@@ -239,9 +247,9 @@ public final class ApprovalCoordinator {
             return
         }
 
-        if let earlyReason = earlyDismissed.take(request.id) {
+        if let pendingReason = pendingDismissalsBeforeEnqueue.take(request.id) {
             completedIDs.insert(request.id)
-            continuation.resume(returning: .deny(earlyReason))
+            continuation.resume(returning: .deny(pendingReason))
             return
         }
 
@@ -294,8 +302,11 @@ public final class ApprovalCoordinator {
             return
         }
 
-        // Gate events or cancellation can reach MainActor before enqueue runs.
-        earlyDismissed.set(reason, for: id)
+        recordPreEnqueueDismissal(id: id, reason: reason)
+    }
+
+    private func recordPreEnqueueDismissal(id: UUID, reason: ApprovalDenialReason) {
+        pendingDismissalsBeforeEnqueue.set(reason, for: id)
     }
 
     private func promoteNextIfNeeded() {

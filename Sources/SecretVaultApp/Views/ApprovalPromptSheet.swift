@@ -169,20 +169,31 @@ public struct ApprovalPromptSheet: View {
             VStack(alignment: .leading, spacing: 10) {
                 detailRow(label: "Pool") {
                     HStack(spacing: 8) {
-                        Text(request.poolDisplayName)
-                            .font(.callout.weight(.semibold))
-                        Text(request.poolSlug.rawValue)
-                            .font(.caption.monospaced().weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                        Spacer(minLength: 0)
+                        HStack(spacing: 8) {
+                            Text(request.poolDisplayName)
+                                .font(.callout.weight(.semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .layoutPriority(0)
+                            Text(request.poolSlug.rawValue)
+                                .font(.caption.monospaced().weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                .layoutPriority(0)
+                        }
+                        .layoutPriority(0)
+                        Spacer(minLength: 4)
                         StatusPill(
                             text: VaultAppModel.formatPolicyLabel(request.policy),
                             tint: item.allowsSessionApproval ? .indigo : .orange,
                             systemImage: "shield"
                         )
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                     }
                 }
 
