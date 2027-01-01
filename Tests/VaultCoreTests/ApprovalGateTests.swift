@@ -100,7 +100,10 @@ final class ApprovalGateTests: XCTestCase {
         poolID: PoolID = PoolID(),
         slug: String = "openai",
         policy: MCPAccessPolicy,
-        peer: AgentPeer
+        peer: AgentPeer,
+        operationDescription: String = "get_secret",
+        reportedKeyHint: KeyFingerprint? = nil,
+        exhaustionReason: ExhaustionReason? = nil
     ) throws -> AccessApprovalRequest {
         AccessApprovalRequest(
             poolID: poolID,
@@ -108,9 +111,9 @@ final class ApprovalGateTests: XCTestCase {
             poolDisplayName: "OpenAI",
             policy: policy,
             peer: peer,
-            operationDescription: "get_secret",
-            reportedKeyHint: nil,
-            exhaustionReason: nil
+            operationDescription: operationDescription,
+            reportedKeyHint: reportedKeyHint,
+            exhaustionReason: exhaustionReason
         )
     }
 
@@ -403,5 +406,413 @@ final class ApprovalGateTests: XCTestCase {
             XCTFail("Expected fail-closed authenticationUnavailable, got \(decision)")
             return
         }
+    }
+
+    func testRequireApprovalEachTimeNeverCoalescesConcurrentRequests() async throws {
+        actor ConcurrentBarrier {
+            private let expected: Int
+            private var arrived = 0
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            init(expected: Int) {
+                self.expected = expected
+            }
+
+            func arriveAndWait() async {
+                arrived += 1
+                if arrived >= expected {
+                    let toResume = waiters
+                    waiters.removeAll()
+                    for waiter in toResume {
+                        waiter.resume()
+                    }
+                    return
+                }
+                await withCheckedContinuation { continuation in
+                    waiters.append(continuation)
+                }
+            }
+        }
+
+        let barrier = ConcurrentBarrier(expected: 2)
+        let confirmCounter = AtomicCounter()
+        let auth = CountingBiometricAuthenticator()
+        let clock = TestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let gate = LocalAuthApprovalGate(
+            clock: clock,
+            promptTimeout: .seconds(2),
+            biometricEnabled: true,
+            authenticator: auth,
+            confirmHandler: { _ in
+                _ = confirmCounter.increment()
+                await barrier.arriveAndWait()
+                return .approveOnce
+            }
+        )
+
+        let poolID = PoolID()
+        let peer = makePeer(pid: 7001)
+        let request = try makeRequest(
+            poolID: poolID,
+            policy: .requireApprovalEachTime,
+            peer: peer
+        )
+
+        async let first = gate.authorize(request)
+        async let second = gate.authorize(request)
+        let decisions = await [first, second]
+
+        XCTAssertEqual(confirmCounter.current, 2)
+        XCTAssertEqual(auth.callCount, 2)
+        XCTAssertEqual(decisions, [.approvedByUser(session: nil), .approvedByUser(session: nil)])
+    }
+
+    func testRequireApprovalPerSessionDoesNotCoalesceDistinctOperations() async throws {
+        actor OperationBarrier {
+            private var seenOperations: Set<String> = []
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func arrive(operation: String) async {
+                seenOperations.insert(operation)
+                if seenOperations.count >= 2 {
+                    let toResume = waiters
+                    waiters.removeAll()
+                    for waiter in toResume {
+                        waiter.resume()
+                    }
+                    return
+                }
+                await withCheckedContinuation { continuation in
+                    waiters.append(continuation)
+                }
+            }
+
+            func allSeen() -> Set<String> {
+                seenOperations
+            }
+        }
+
+        let barrier = OperationBarrier()
+        let confirmCounter = AtomicCounter()
+        let clock = TestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let gate = LocalAuthApprovalGate(
+            clock: clock,
+            promptTimeout: .seconds(2),
+            biometricEnabled: false,
+            confirmHandler: { request in
+                _ = confirmCounter.increment()
+                await barrier.arrive(operation: request.operationDescription)
+                if request.operationDescription == "report_quota_exhausted" {
+                    return .deny(.userRejected)
+                }
+                return .approveOnce
+            }
+        )
+
+        let poolID = PoolID()
+        let peer = makePeer(pid: 7002)
+        let policy = MCPAccessPolicy.requireApprovalPerSession(duration: .fifteenMinutes)
+        let hint = KeyFingerprint.derive(from: try SecretMaterial("sk-billing-test-111122223333"))
+
+        let readRequest = try makeRequest(
+            poolID: poolID,
+            policy: policy,
+            peer: peer,
+            operationDescription: "get_secret"
+        )
+        let reportRequest = try makeRequest(
+            poolID: poolID,
+            policy: policy,
+            peer: peer,
+            operationDescription: "report_quota_exhausted",
+            reportedKeyHint: hint,
+            exhaustionReason: .billingDisabled
+        )
+
+        async let readDecision = gate.authorize(readRequest)
+        async let reportDecision = gate.authorize(reportRequest)
+        let (r1, r2) = await (readDecision, reportDecision)
+
+        let seen = await barrier.allSeen()
+        XCTAssertEqual(seen, Set(["get_secret", "report_quota_exhausted"]))
+        XCTAssertEqual(confirmCounter.current, 2)
+        XCTAssertEqual(r1, .approvedByUser(session: nil))
+        XCTAssertEqual(r2, .denied(.userRejected))
+    }
+
+    func testApproveOnceOnCoalescedPerSessionPromptGrantsOnlyPrimaryAndRePromptsSecondary() async throws {
+        actor FirstPromptGate {
+            private var callNumber = 0
+            private var enteredFirst: CheckedContinuation<Void, Never>?
+            private var releaseFirst: CheckedContinuation<Void, Never>?
+            private var firstHasEntered = false
+
+            func nextConfirmDecision() async -> ApprovalConfirmationDecision {
+                callNumber += 1
+                let current = callNumber
+                if current == 1 {
+                    firstHasEntered = true
+                    enteredFirst?.resume()
+                    enteredFirst = nil
+                    await withCheckedContinuation { continuation in
+                        releaseFirst = continuation
+                    }
+                    return .approveOnce
+                }
+                return .deny(.userRejected)
+            }
+
+            func waitForFirstEntry() async {
+                if firstHasEntered {
+                    return
+                }
+                await withCheckedContinuation { continuation in
+                    enteredFirst = continuation
+                }
+            }
+
+            func releaseFirstPrompt() {
+                releaseFirst?.resume()
+                releaseFirst = nil
+            }
+
+            func totalCalls() -> Int {
+                callNumber
+            }
+        }
+
+        let promptGate = FirstPromptGate()
+        let clock = TestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let gate = LocalAuthApprovalGate(
+            clock: clock,
+            promptTimeout: .seconds(5),
+            biometricEnabled: false,
+            confirmHandler: { _ in
+                await promptGate.nextConfirmDecision()
+            }
+        )
+
+        let poolID = PoolID()
+        let peer = makePeer(pid: 7003)
+        let request = try makeRequest(
+            poolID: poolID,
+            policy: .requireApprovalPerSession(duration: .fifteenMinutes),
+            peer: peer
+        )
+
+        let firstTask = Task { await gate.authorize(request) }
+        await promptGate.waitForFirstEntry()
+
+        let secondTask = Task { await gate.authorize(request) }
+        try await Task.sleep(for: .milliseconds(30))
+        await promptGate.releaseFirstPrompt()
+
+        let firstDecision = await firstTask.value
+        let secondDecision = await secondTask.value
+        let totalPrompts = await promptGate.totalCalls()
+
+        XCTAssertEqual(totalPrompts, 2)
+        XCTAssertEqual(firstDecision, .approvedByUser(session: nil))
+        XCTAssertEqual(secondDecision, .denied(.userRejected))
+        let sessions = await gate.activeSessions()
+        XCTAssertTrue(sessions.isEmpty)
+    }
+
+    func testPromptTimeoutEmitsPromptFinishedImmediatelyWithoutDeadlockingConfirmHandler() async throws {
+        final class UncancellableSheetCoordinator: @unchecked Sendable {
+            private let lock = NSLock()
+            private var startedID: UUID?
+            private var finishedCounts: [UUID: Int] = [:]
+            private var waitingContinuations: [UUID: CheckedContinuation<Void, Never>] = [:]
+            private var finishedIDs: Set<UUID> = []
+
+            func recordPromptStarted(id: UUID) {
+                lock.lock()
+                startedID = id
+                lock.unlock()
+            }
+
+            func lastStartedID() -> UUID? {
+                lock.lock()
+                defer { lock.unlock() }
+                return startedID
+            }
+
+            func recordPromptFinished(id: UUID) {
+                let continuation: CheckedContinuation<Void, Never>?
+                lock.lock()
+                finishedCounts[id, default: 0] += 1
+                finishedIDs.insert(id)
+                continuation = waitingContinuations.removeValue(forKey: id)
+                lock.unlock()
+                continuation?.resume()
+            }
+
+            func waitForPromptFinished(id: UUID) async {
+                await withCheckedContinuation { continuation in
+                    let alreadyFinished: Bool
+                    lock.lock()
+                    if finishedIDs.contains(id) {
+                        alreadyFinished = true
+                    } else {
+                        waitingContinuations[id] = continuation
+                        alreadyFinished = false
+                    }
+                    lock.unlock()
+                    if alreadyFinished {
+                        continuation.resume()
+                    }
+                }
+            }
+
+            func finishedCount(for id: UUID) -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return finishedCounts[id, default: 0]
+            }
+        }
+
+        let coordinator = UncancellableSheetCoordinator()
+        let clock = TestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let gate = LocalAuthApprovalGate(
+            clock: clock,
+            promptTimeout: .milliseconds(80),
+            biometricEnabled: false,
+            confirmHandler: { request in
+                await coordinator.waitForPromptFinished(id: request.id)
+                try? await Task.sleep(for: .milliseconds(250))
+                return .approveOnce
+            },
+            onEvent: { event in
+                switch event {
+                case .promptStarted(let notice):
+                    coordinator.recordPromptStarted(id: notice.id)
+                case .promptFinished(let id):
+                    coordinator.recordPromptFinished(id: id)
+                case .sessionsChanged:
+                    break
+                }
+            }
+        )
+
+        let request = try makeRequest(
+            policy: .requireApprovalEachTime,
+            peer: makePeer(pid: 7004)
+        )
+
+        let start = ContinuousClock().now
+        let decision = await gate.authorize(request)
+        let elapsed = ContinuousClock().now - start
+
+        XCTAssertEqual(decision, .denied(.timedOut))
+        XCTAssertLessThan(elapsed, .milliseconds(250))
+
+        try await Task.sleep(for: .milliseconds(300))
+        let unwrappedID = try XCTUnwrap(coordinator.lastStartedID())
+        XCTAssertEqual(coordinator.finishedCount(for: unwrappedID), 1)
+    }
+
+    func testRevokeSessionsCancelsSupersededInFlightPromptsAndEmitsPromptFinished() async throws {
+        final class PromptEventTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var startedByPool: [PoolID: UUID] = [:]
+            private var finishedCounts: [UUID: Int] = [:]
+            private var startWaiters: [PoolID: CheckedContinuation<UUID, Never>] = [:]
+
+            func record(_ event: ApprovalPromptEvent) {
+                switch event {
+                case .promptStarted(let notice):
+                    let waiter: CheckedContinuation<UUID, Never>?
+                    lock.lock()
+                    startedByPool[notice.poolID] = notice.id
+                    waiter = startWaiters.removeValue(forKey: notice.poolID)
+                    lock.unlock()
+                    waiter?.resume(returning: notice.id)
+                case .promptFinished(let id):
+                    lock.lock()
+                    finishedCounts[id, default: 0] += 1
+                    lock.unlock()
+                case .sessionsChanged:
+                    break
+                }
+            }
+
+            func waitForPromptStart(poolID: PoolID) async -> UUID {
+                await withCheckedContinuation { continuation in
+                    let existing: UUID?
+                    lock.lock()
+                    existing = startedByPool[poolID]
+                    if existing == nil {
+                        startWaiters[poolID] = continuation
+                    }
+                    lock.unlock()
+                    if let existing {
+                        continuation.resume(returning: existing)
+                    }
+                }
+            }
+
+            func finishedCount(for id: UUID) -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return finishedCounts[id, default: 0]
+            }
+        }
+
+        let tracker = PromptEventTracker()
+        let slowAuth = CountingBiometricAuthenticator(delay: .seconds(5))
+        let clock = TestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let gate = LocalAuthApprovalGate(
+            clock: clock,
+            promptTimeout: .seconds(5),
+            biometricEnabled: true,
+            authenticator: slowAuth,
+            onEvent: { event in
+                tracker.record(event)
+            }
+        )
+
+        let poolA = PoolID()
+        let poolB = PoolID()
+        let reqA = try makeRequest(
+            poolID: poolA,
+            slug: "pool-a",
+            policy: .requireApprovalPerSession(duration: .fifteenMinutes),
+            peer: makePeer(pid: 7010)
+        )
+        let reqB = try makeRequest(
+            poolID: poolB,
+            slug: "pool-b",
+            policy: .requireApprovalEachTime,
+            peer: makePeer(pid: 7011)
+        )
+
+        let taskA = Task { await gate.authorize(reqA) }
+        let taskB = Task { await gate.authorize(reqB) }
+
+        let promptIDA = await tracker.waitForPromptStart(poolID: poolA)
+        let promptIDB = await tracker.waitForPromptStart(poolID: poolB)
+
+        let startA = ContinuousClock().now
+        await gate.revokeSessions(for: poolA)
+        let decisionA = await taskA.value
+        let elapsedA = ContinuousClock().now - startA
+
+        XCTAssertEqual(decisionA, .denied(.userRejected))
+        XCTAssertLessThan(elapsedA, .milliseconds(500))
+        XCTAssertEqual(tracker.finishedCount(for: promptIDA), 1)
+        XCTAssertEqual(tracker.finishedCount(for: promptIDB), 0)
+
+        let startB = ContinuousClock().now
+        await gate.revokeSessions(for: nil)
+        let decisionB = await taskB.value
+        let elapsedB = ContinuousClock().now - startB
+
+        XCTAssertEqual(decisionB, .denied(.userRejected))
+        XCTAssertLessThan(elapsedB, .milliseconds(500))
+        XCTAssertEqual(tracker.finishedCount(for: promptIDB), 1)
+
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(slowAuth.cancelledCount, 2)
     }
 }

@@ -162,7 +162,6 @@ internal final class LoginKeychainStore: KeychainStore {
             kSecAttrService as String: serviceName,
         ]
 
-        // Traditional Login Keychain deletes one matching item per SecItemDelete call.
         for _ in 0..<10_000 {
             let status = SecItemDelete(query as CFDictionary)
             if status == errSecItemNotFound {

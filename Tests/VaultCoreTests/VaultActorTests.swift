@@ -47,6 +47,7 @@ private final class InMemoryKeychainStore: KeychainStore, @unchecked Sendable {
     private var items: [KeyID: SecretMaterial] = [:]
     private let recorder: OperationRecorder?
     var failNextSave = false
+    var readErrorForKey: [KeyID: KeychainStoreError] = [:]
 
     init(recorder: OperationRecorder? = nil, initial: [KeyID: SecretMaterial] = [:]) {
         self.recorder = recorder
@@ -68,10 +69,19 @@ private final class InMemoryKeychainStore: KeychainStore, @unchecked Sendable {
         recorder?.record("keychain.read")
         lock.lock()
         defer { lock.unlock() }
+        if let injectedError = readErrorForKey.removeValue(forKey: keyID) {
+            throw injectedError
+        }
         guard let secret = items[keyID] else {
             throw .itemNotFound
         }
         return secret
+    }
+
+    func failNextRead(for keyID: KeyID, with error: KeychainStoreError) {
+        lock.lock()
+        readErrorForKey[keyID] = error
+        lock.unlock()
     }
 
     func delete(for keyID: KeyID) throws(KeychainStoreError) {
@@ -167,9 +177,14 @@ private actor ControllableApprovalGate: ApprovalGate {
     private var waitingForEnterContinuation: CheckedContinuation<Void, Never>?
     var suspendNextAuthorize = false
     var revokedPoolIDs: [PoolID?] = []
+    var recordedPolicies: [MCPAccessPolicy] = []
 
     func setNextDecision(_ decision: ApprovalDecision) {
         nextDecision = decision
+    }
+
+    func resetRecordedPolicies() {
+        recordedPolicies.removeAll()
     }
 
     func enableSuspendOnNextAuthorize() {
@@ -192,6 +207,7 @@ private actor ControllableApprovalGate: ApprovalGate {
     }
 
     func authorize(_ request: AccessApprovalRequest) async -> ApprovalDecision {
+        recordedPolicies.append(request.policy)
         if suspendNextAuthorize {
             suspendNextAuthorize = false
             return await withCheckedContinuation { continuation in
@@ -207,6 +223,54 @@ private actor ControllableApprovalGate: ApprovalGate {
 
     func revokeSessions(for poolID: PoolID?) async {
         revokedPoolIDs.append(poolID)
+    }
+}
+
+private actor ControllableEnvSyncer: EnvFileSyncer {
+    private let underlying = AtomicEnvFileSyncer()
+    private var shouldBlockNext = false
+    private var blockedContinuation: CheckedContinuation<Void, Never>?
+    private var waitForBlockContinuation: CheckedContinuation<Void, Never>?
+    private var failForPath: [AbsoluteFilePath: EnvSyncFailureReason] = [:]
+    var syncedCalls: [(filePath: AbsoluteFilePath, keyID: KeyID, value: String)] = []
+
+    func blockNextCall() {
+        shouldBlockNext = true
+    }
+
+    func failSync(for path: AbsoluteFilePath, reason: EnvSyncFailureReason) {
+        failForPath[path] = reason
+    }
+
+    func waitUntilBlocked() async {
+        if blockedContinuation != nil {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waitForBlockContinuation = continuation
+        }
+    }
+
+    func releaseBlockedCall() {
+        let continuation = blockedContinuation
+        blockedContinuation = nil
+        continuation?.resume()
+    }
+
+    func sync(target: EnvSyncTarget, keyID: KeyID, secret: SecretMaterial, at now: Date) async -> EnvSyncStatus {
+        if shouldBlockNext {
+            shouldBlockNext = false
+            await withCheckedContinuation { continuation in
+                blockedContinuation = continuation
+                waitForBlockContinuation?.resume()
+                waitForBlockContinuation = nil
+            }
+        }
+        syncedCalls.append((target.filePath, keyID, secret.exposeUTF8()))
+        if let reason = failForPath[target.filePath] {
+            return .failed(at: now, reason: reason)
+        }
+        return await underlying.sync(target: target, keyID: keyID, secret: secret, at: now)
     }
 }
 
@@ -237,7 +301,8 @@ final class VaultActorTests: XCTestCase {
 
     private func makeHarness(
         recorder: OperationRecorder? = nil,
-        approvalGate: (any ApprovalGate)? = nil
+        approvalGate: (any ApprovalGate)? = nil,
+        envSyncer: (any EnvFileSyncer)? = nil
     ) -> (
         vault: Vault,
         keychain: InMemoryKeychainStore,
@@ -249,19 +314,19 @@ final class VaultActorTests: XCTestCase {
         let clock = MutableClock()
         let keychain = InMemoryKeychainStore(recorder: recorder)
         let stateStore = InMemoryStateStore(recorder: recorder)
-        let envSyncer = InMemoryEnvSyncer()
+        let defaultEnvSyncer = InMemoryEnvSyncer()
         let auditLog = InMemoryAuditLog()
         let gate = approvalGate ?? LocalAuthApprovalGate(clock: clock, biometricEnabled: false)
         let deps = VaultDependencies(
             keychain: keychain,
             stateStore: stateStore,
-            envSyncer: envSyncer,
+            envSyncer: envSyncer ?? defaultEnvSyncer,
             auditLog: auditLog,
             approvalGate: gate,
             clock: clock
         )
         let vault = Vault(dependencies: deps)
-        return (vault, keychain, stateStore, envSyncer, auditLog, clock)
+        return (vault, keychain, stateStore, defaultEnvSyncer, auditLog, clock)
     }
 
     func testConcurrentReportQuotaExhaustedSerializesWithoutDoubleRotation() async throws {
@@ -825,5 +890,508 @@ final class VaultActorTests: XCTestCase {
         let store = AtomicJSONStateStore(filePath: try AbsoluteFilePath(symlinkState.path))
         XCTAssertThrowsError(try store.load())
         XCTAssertThrowsError(try store.save([]))
+    }
+
+    func testPostAwaitPolicyTighteningReauthorizesOrDeniesOnFetchAndQuotaRotation() async throws {
+        let gate = ControllableApprovalGate()
+        let harness = makeHarness(approvalGate: gate)
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("tighten-pool"),
+                displayName: "Tighten Pool",
+                accessPolicy: .autoApprove
+            )
+        )
+        let k1 = try await harness.vault.addKey(poolID: pool.id, label: "K1", secret: try SecretMaterial("sk-tight-1-111122223333"))
+        _ = try await harness.vault.addKey(poolID: pool.id, label: "K2", secret: try SecretMaterial("sk-tight-2-444455556666"))
+        let caller = CallerIdentity.mcpAgent(makePeer())
+
+        await gate.resetRecordedPolicies()
+        await gate.setNextDecision(.denied(.userRejected))
+        await gate.enableSuspendOnNextAuthorize()
+        let autoToEachDenyTask = Task {
+            try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: caller)
+        }
+        await gate.waitUntilAuthorizeSuspends()
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: .requireApprovalEachTime,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resumeSuspendedAuthorize(with: .approvedAuto)
+
+        do {
+            _ = try await autoToEachDenyTask.value
+            XCTFail("Expected .approvalDenied when policy tightened from .autoApprove to .requireApprovalEachTime")
+        } catch let error as VaultError {
+            XCTAssertEqual(error, .approvalDenied(.userRejected))
+        }
+        let recordedAutoToEach = await gate.recordedPolicies
+        XCTAssertEqual(recordedAutoToEach, [.autoApprove, .requireApprovalEachTime])
+
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: .autoApprove,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resetRecordedPolicies()
+        await gate.setNextDecision(.approvedByUser(session: nil))
+        await gate.enableSuspendOnNextAuthorize()
+        let autoToEachAllowTask = Task {
+            try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: caller)
+        }
+        await gate.waitUntilAuthorizeSuspends()
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: .requireApprovalEachTime,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resumeSuspendedAuthorize(with: .approvedAuto)
+        let allowedLease = try await autoToEachAllowTask.value
+        XCTAssertEqual(allowedLease.keyID, k1.id)
+        let recordedAllow = await gate.recordedPolicies
+        XCTAssertEqual(recordedAllow, [.autoApprove, .requireApprovalEachTime])
+
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: .requireApprovalPerSession(duration: .oneHour),
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resetRecordedPolicies()
+        await gate.setNextDecision(.denied(.userRejected))
+        await gate.enableSuspendOnNextAuthorize()
+        let sessionToEachFetchTask = Task {
+            try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: caller)
+        }
+        await gate.waitUntilAuthorizeSuspends()
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: .requireApprovalEachTime,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resumeSuspendedAuthorize(
+            with: .approvedByCachedSession(ApprovalSessionID(), expiresAt: harness.clock.now().addingTimeInterval(3600))
+        )
+        do {
+            _ = try await sessionToEachFetchTask.value
+            XCTFail("Expected .approvalDenied when policy tightened from .requireApprovalPerSession to .requireApprovalEachTime")
+        } catch let error as VaultError {
+            XCTAssertEqual(error, .approvalDenied(.userRejected))
+        }
+        let recordedSessionToEach = await gate.recordedPolicies
+        XCTAssertEqual(recordedSessionToEach, [.requireApprovalPerSession(duration: .oneHour), .requireApprovalEachTime])
+
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: .requireApprovalPerSession(duration: .oneHour),
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resetRecordedPolicies()
+        await gate.setNextDecision(.denied(.userRejected))
+        await gate.enableSuspendOnNextAuthorize()
+        let sessionToEachRotateTask = Task {
+            try await harness.vault.reportQuotaExhausted(slug: pool.slug, keyID: k1.id, caller: caller)
+        }
+        await gate.waitUntilAuthorizeSuspends()
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: .requireApprovalEachTime,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resumeSuspendedAuthorize(with: .approvedByUser(session: nil))
+        do {
+            _ = try await sessionToEachRotateTask.value
+            XCTFail("Expected .approvalDenied on rotation after policy tightened to .requireApprovalEachTime")
+        } catch let error as VaultError {
+            XCTAssertEqual(error, .approvalDenied(.userRejected))
+        }
+        let activeAfterDeniedRotate = await harness.vault.snapshot().pool(id: pool.id)?.activeKeyID
+        XCTAssertEqual(activeAfterDeniedRotate, k1.id)
+
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: .autoApprove,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.enableSuspendOnNextAuthorize()
+        let renamedTask = Task {
+            try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: caller)
+        }
+        await gate.waitUntilAuthorizeSuspends()
+        let renamedSlug = try PoolSlug("tighten-pool-renamed")
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: renamedSlug,
+                displayName: pool.displayName,
+                accessPolicy: .autoApprove,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resumeSuspendedAuthorize(with: .approvedAuto)
+        do {
+            _ = try await renamedTask.value
+            XCTFail("Expected .poolNotFound when pool slug changed mid-flight")
+        } catch let error as VaultError {
+            XCTAssertEqual(error, .poolNotFound(pool.slug))
+        }
+
+        await gate.enableSuspendOnNextAuthorize()
+        let doubleTightenTask = Task {
+            try await harness.vault.fetchActiveSecret(slug: renamedSlug, caller: caller)
+        }
+        await gate.waitUntilAuthorizeSuspends()
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: renamedSlug,
+                displayName: pool.displayName,
+                accessPolicy: .requireApprovalPerSession(duration: .oneHour),
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.enableSuspendOnNextAuthorize()
+        await gate.resumeSuspendedAuthorize(with: .approvedAuto)
+        await gate.waitUntilAuthorizeSuspends()
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: renamedSlug,
+                displayName: pool.displayName,
+                accessPolicy: .requireApprovalEachTime,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: []
+            )
+        )
+        await gate.resumeSuspendedAuthorize(with: .approvedByUser(session: nil))
+        do {
+            _ = try await doubleTightenTask.value
+            XCTFail("Expected .approvalDenied when policy keeps tightening past 2 attempts")
+        } catch let error as VaultError {
+            XCTAssertEqual(error, .approvalDenied(.userRejected))
+        }
+    }
+
+    func testEnvSyncSingleFlightConvergesAcrossThreeOverlappingRotations() async throws {
+        let syncer = ControllableEnvSyncer()
+        let harness = makeHarness(envSyncer: syncer)
+        let envURL = tempDir.appendingPathComponent("converge.env")
+        let target = EnvSyncTarget(
+            filePath: try AbsoluteFilePath(envURL.path),
+            variableName: try EnvVarName("OPENAI_API_KEY"),
+            format: .dotenv
+        )
+
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("converge"),
+                displayName: "Converge",
+                accessPolicy: .autoApprove,
+                envSyncTargets: [target]
+            )
+        )
+        let k1 = try await harness.vault.addKey(poolID: pool.id, label: "K1", secret: try SecretMaterial("sk-conv-1-111122223333"))
+        let k2 = try await harness.vault.addKey(poolID: pool.id, label: "K2", secret: try SecretMaterial("sk-conv-2-444455556666"))
+        let k3 = try await harness.vault.addKey(poolID: pool.id, label: "K3", secret: try SecretMaterial("sk-conv-3-777788889999"))
+        let k4 = try await harness.vault.addKey(poolID: pool.id, label: "K4", secret: try SecretMaterial("sk-conv-4-000011112222"))
+
+        XCTAssertEqual(try String(contentsOf: envURL, encoding: .utf8), "OPENAI_API_KEY='sk-conv-1-111122223333'\n")
+        _ = k1
+
+        await syncer.blockNextCall()
+        let wave1 = Task {
+            try await harness.vault.manualRotate(poolID: pool.id, targetKeyID: k2.id)
+        }
+        await syncer.waitUntilBlocked()
+
+        await syncer.blockNextCall()
+        _ = try await harness.vault.manualRotate(poolID: pool.id, targetKeyID: k3.id)
+        await syncer.releaseBlockedCall()
+
+        await syncer.waitUntilBlocked()
+        _ = try await harness.vault.manualRotate(poolID: pool.id, targetKeyID: k4.id)
+        await syncer.releaseBlockedCall()
+
+        _ = try await wave1.value
+
+        let onDisk = try String(contentsOf: envURL, encoding: .utf8)
+        XCTAssertEqual(onDisk, "OPENAI_API_KEY='sk-conv-4-000011112222'\n")
+
+        let finalPool = await harness.vault.snapshot().pool(id: pool.id)
+        XCTAssertEqual(finalPool?.activeKeyID, k4.id)
+        guard case .synced(let syncedKeyID, _) = finalPool?.envSyncTargets.first?.lastSyncStatus else {
+            XCTFail("Expected .synced(keyID: k4), got \(String(describing: finalPool?.envSyncTargets.first?.lastSyncStatus))")
+            return
+        }
+        XCTAssertEqual(syncedKeyID, k4.id)
+    }
+
+    func testEnvSyncDoesNotOverwriteNewTargetStatusWhenTargetPathChangesMidSync() async throws {
+        let syncer = ControllableEnvSyncer()
+        let harness = makeHarness(envSyncer: syncer)
+        let oldURL = tempDir.appendingPathComponent("old.env")
+        let newURL = tempDir.appendingPathComponent("new.env")
+        let oldPath = try AbsoluteFilePath(oldURL.path)
+        let newPath = try AbsoluteFilePath(newURL.path)
+        let targetID = UUID()
+
+        let initialTarget = EnvSyncTarget(
+            id: targetID,
+            filePath: oldPath,
+            variableName: try EnvVarName("API_KEY"),
+            format: .dotenv
+        )
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("target-edit"),
+                displayName: "Target Edit",
+                accessPolicy: .autoApprove,
+                envSyncTargets: [initialTarget]
+            )
+        )
+        _ = try await harness.vault.addKey(poolID: pool.id, label: "K1", secret: try SecretMaterial("sk-edit-1-111122223333"))
+        let k2 = try await harness.vault.addKey(poolID: pool.id, label: "K2", secret: try SecretMaterial("sk-edit-2-444455556666"))
+
+        await syncer.failSync(for: oldPath, reason: .permissionDenied(oldPath.rawValue))
+        await syncer.blockNextCall()
+        let rotateTask = Task {
+            try await harness.vault.manualRotate(poolID: pool.id, targetKeyID: k2.id)
+        }
+        await syncer.waitUntilBlocked()
+
+        let updatedTarget = EnvSyncTarget(
+            id: targetID,
+            filePath: newPath,
+            variableName: try EnvVarName("API_KEY"),
+            format: .dotenv
+        )
+        _ = try await harness.vault.updatePool(
+            id: pool.id,
+            UpdatePoolInput(
+                slug: pool.slug,
+                displayName: pool.displayName,
+                accessPolicy: pool.accessPolicy,
+                cooldownPolicy: pool.cooldownPolicy,
+                envSyncTargets: [updatedTarget]
+            )
+        )
+
+        await syncer.releaseBlockedCall()
+        _ = try await rotateTask.value
+
+        let newContent = try String(contentsOf: newURL, encoding: .utf8)
+        XCTAssertEqual(newContent, "API_KEY='sk-edit-2-444455556666'\n")
+
+        let finalTarget = await harness.vault.snapshot().pool(id: pool.id)?.envSyncTargets.first
+        XCTAssertEqual(finalTarget?.filePath, newPath)
+        guard case .synced(let syncedKeyID, _) = finalTarget?.lastSyncStatus else {
+            XCTFail("Expected .synced for new path, got \(String(describing: finalTarget?.lastSyncStatus))")
+            return
+        }
+        XCTAssertEqual(syncedKeyID, k2.id)
+
+        let auditEvents = try await harness.vault.recentAuditEvents(limit: 20, poolID: pool.id)
+        XCTAssertFalse(auditEvents.contains(where: { $0.action == .envSyncFailed }))
+    }
+
+    func testSecondaryHardeningPathsAuditRevealReplaceAndQuotaBroadcast() async throws {
+        let longNonExistent = tempDir
+            .appendingPathComponent(String(repeating: "x", count: 60), isDirectory: true)
+            .appendingPathComponent(String(repeating: "y", count: 60), isDirectory: true)
+        let readOnlyPaths = try VaultPaths.resolve(
+            appSupportDirectory: longNonExistent,
+            prepareDirectories: false
+        )
+        XCTAssertTrue(readOnlyPaths.usesFallbackSocketDirectory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: longNonExistent.path))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: readOnlyPaths.socketPath.fileURL.deletingLastPathComponent().path
+            )
+        )
+
+        let dirAuditURL = tempDir.appendingPathComponent("audit-dir.jsonl", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirAuditURL, withIntermediateDirectories: true)
+        let dirAuditLog = NDJSONAuditLog(filePath: try AbsoluteFilePath(dirAuditURL.path))
+        await dirAuditLog.append(
+            AuditEvent(timestamp: Date(), caller: .humanApp, action: .poolCreated, outcome: .succeeded)
+        )
+        do {
+            _ = try await dirAuditLog.recent(limit: 5, poolID: nil)
+            XCTFail("Expected .storageError when audit path is a directory")
+        } catch {
+            guard case .storageError = error else {
+                XCTFail("Expected .storageError, got \(error)")
+                return
+            }
+        }
+
+        let harness = makeHarness()
+        let envURL = tempDir.appendingPathComponent("hardening.env")
+        let target = EnvSyncTarget(
+            filePath: try AbsoluteFilePath(envURL.path),
+            variableName: try EnvVarName("HARDENING_KEY"),
+            format: .dotenv
+        )
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("hardening"),
+                displayName: "Hardening",
+                accessPolicy: .autoApprove,
+                envSyncTargets: [target]
+            )
+        )
+        let k1 = try await harness.vault.addKey(poolID: pool.id, label: "K1", secret: try SecretMaterial("sk-hard-1-111122223333"))
+        let k2 = try await harness.vault.addKey(poolID: pool.id, label: "K2", secret: try SecretMaterial("sk-hard-2-444455556666"))
+
+        harness.keychain.removeExternally(k1.id)
+        harness.stateStore.failNextSave = true
+        do {
+            _ = try await harness.vault.revealSecret(poolID: pool.id, keyID: k1.id)
+            XCTFail("Expected .storageError when revealSecret state save fails")
+        } catch {
+            XCTAssertEqual(error, .storageError("injected state persistence failure"))
+        }
+        let slotAfterFailedSave = await harness.vault.snapshot().pool(id: pool.id)?.slots.first(where: { $0.id == k1.id })
+        XCTAssertEqual(slotAfterFailedSave?.availability, .healthy)
+
+        harness.keychain.removeExternally(k2.id)
+        do {
+            _ = try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: .mcpAgent(makePeer()))
+            XCTFail("Expected .poolAllUnavailable when all keys are missing from Keychain")
+        } catch {
+            XCTAssertEqual(error, .poolAllUnavailable(pool.slug))
+        }
+        let targetAfterAllMissing = await harness.vault.snapshot().pool(id: pool.id)?.envSyncTargets.first
+        XCTAssertEqual(targetAfterAllMissing?.lastSyncStatus, .skippedAllExhausted)
+
+        let restoredHealthy = try await harness.vault.replaceKeySecret(
+            poolID: pool.id,
+            keyID: k1.id,
+            secret: try SecretMaterial("sk-restored-1-111122223333"),
+            resetAvailability: false
+        )
+        XCTAssertEqual(restoredHealthy.availability, .healthy)
+
+        _ = try await harness.vault.replaceKeySecret(
+            poolID: pool.id,
+            keyID: k2.id,
+            secret: try SecretMaterial("sk-restored-2-444455556666"),
+            resetAvailability: true
+        )
+        _ = try await harness.vault.setKeyDisabled(poolID: pool.id, keyID: k2.id, disabled: true)
+        harness.keychain.removeExternally(k2.id)
+        do {
+            _ = try await harness.vault.revealSecret(poolID: pool.id, keyID: k2.id)
+            XCTFail("Expected .keychainMissingSecret")
+        } catch {
+            XCTAssertEqual(error, .keychainMissingSecret(k2.id))
+        }
+        let restoredDisabled = try await harness.vault.replaceKeySecret(
+            poolID: pool.id,
+            keyID: k2.id,
+            secret: try SecretMaterial("sk-restored-2b-444455556666"),
+            resetAvailability: false
+        )
+        if case .disabled = restoredDisabled.availability {} else {
+            XCTFail("Expected prior .disabled availability restored, got \(restoredDisabled.availability)")
+        }
+
+        _ = try await harness.vault.setKeyDisabled(poolID: pool.id, keyID: k2.id, disabled: false)
+        let stream = await harness.vault.updates()
+        var iterator = stream.makeAsyncIterator()
+        let initialSnap = await iterator.next()
+        XCTAssertEqual(initialSnap?.pool(id: pool.id)?.activeKeyID, k1.id)
+
+        harness.keychain.failNextRead(for: k2.id, with: .osStatus(-25308, operation: "SecItemCopyMatching"))
+        do {
+            _ = try await harness.vault.reportQuotaExhausted(
+                slug: pool.slug,
+                keyID: k1.id,
+                caller: .mcpAgent(makePeer())
+            )
+            XCTFail("Expected Keychain error when reading replacement key")
+        } catch {
+            XCTAssertEqual(error, .keychainError(status: -25308, operation: "SecItemCopyMatching"))
+        }
+        let broadcastAfterError = await iterator.next()
+        XCTAssertEqual(broadcastAfterError?.pool(id: pool.id)?.activeKeyID, k2.id)
+
+        let persistFailHarness = makeHarness()
+        let persistTarget = EnvSyncTarget(
+            filePath: try AbsoluteFilePath(tempDir.appendingPathComponent("persist-fail.env").path),
+            variableName: try EnvVarName("PERSIST_KEY"),
+            format: .dotenv
+        )
+        let persistPool = try await persistFailHarness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("persist-fail"),
+                displayName: "Persist Fail",
+                accessPolicy: .autoApprove,
+                envSyncTargets: [persistTarget]
+            )
+        )
+        _ = try await persistFailHarness.vault.addKey(
+            poolID: persistPool.id,
+            label: "P1",
+            secret: try SecretMaterial("sk-persist-1-111122223333")
+        )
+        let p2 = try await persistFailHarness.vault.addKey(
+            poolID: persistPool.id,
+            label: "P2",
+            secret: try SecretMaterial("sk-persist-2-444455556666")
+        )
+        _ = try await persistFailHarness.vault.manualRotate(poolID: persistPool.id, targetKeyID: p2.id)
+        let statusBeforePersistFail = await persistFailHarness.vault.snapshot().pool(id: persistPool.id)?.envSyncTargets.first?.lastSyncStatus
+        persistFailHarness.clock.advance(by: 10)
+        persistFailHarness.stateStore.failNextSave = true
+        _ = try await persistFailHarness.vault.retryEnvSync(poolID: persistPool.id)
+        let statusAfterPersistFail = await persistFailHarness.vault.snapshot().pool(id: persistPool.id)?.envSyncTargets.first?.lastSyncStatus
+        XCTAssertEqual(statusAfterPersistFail, statusBeforePersistFail)
+        let eventsAfterPersistFail = try await persistFailHarness.vault.recentAuditEvents(limit: 5, poolID: persistPool.id)
+        XCTAssertEqual(eventsAfterPersistFail.first?.action, .envSyncFailed)
+        XCTAssertTrue(eventsAfterPersistFail.first?.detail?.hasPrefix("state_persist_failed:") == true)
     }
 }

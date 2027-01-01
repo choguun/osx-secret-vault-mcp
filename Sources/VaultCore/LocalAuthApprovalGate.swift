@@ -203,16 +203,215 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         let grantKey: PeerGrantKey
     }
 
-    private enum PromptOutcome: Sendable {
+    private struct CoalesceKey: Hashable, Sendable {
+        let poolID: PoolID
+        let grantKey: PeerGrantKey
+        let operationDescription: String
+        let reportedKeyHint: KeyFingerprint?
+        let exhaustionReason: ExhaustionReason?
+    }
+
+    private enum PromptOutcome: Equatable, Sendable {
         case approved(grantSession: Bool)
         case denied(ApprovalDenialReason)
     }
 
-    private struct InFlightPrompt {
+    private final class PromptController: @unchecked Sendable {
         let id: UUID
+        let poolID: PoolID
         let policy: MCPAccessPolicy
+        let coalesceKey: CoalesceKey?
         let generation: (global: UInt64, pool: UInt64)
-        let task: Task<ApprovalDecision, Never>
+
+        private let lock = NSLock()
+        private let onEvent: @Sendable (ApprovalPromptEvent) -> Void
+        private var didEmitFinished = false
+        private var outcome: PromptOutcome?
+        private var continuation: CheckedContinuation<PromptOutcome, Never>?
+        private var workerTask: Task<Void, Never>?
+        private var timeoutTask: Task<Void, Never>?
+
+        init(
+            id: UUID,
+            poolID: PoolID,
+            policy: MCPAccessPolicy,
+            coalesceKey: CoalesceKey?,
+            generation: (global: UInt64, pool: UInt64),
+            onEvent: @escaping @Sendable (ApprovalPromptEvent) -> Void
+        ) {
+            self.id = id
+            self.poolID = poolID
+            self.policy = policy
+            self.coalesceKey = coalesceKey
+            self.generation = generation
+            self.onEvent = onEvent
+        }
+
+        var isResolved: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return outcome != nil
+        }
+
+        var canCoalesce: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            switch outcome {
+            case nil, .approved(grantSession: true):
+                return true
+            case .approved(grantSession: false), .denied:
+                return false
+            }
+        }
+
+        func start(
+            request: ApprovalConfirmationRequest,
+            timeout: Duration,
+            biometricEnabled: Bool,
+            authenticator: any BiometricAuthenticator,
+            confirmHandler: ApprovalConfirmHandler?
+        ) {
+            if confirmHandler == nil && !biometricEnabled {
+                resolve(with: .denied(.authenticationUnavailable("Interactive approval is disabled")))
+                return
+            }
+
+            let worker = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                var grantSession: Bool
+                if case .requireApprovalPerSession = request.policy {
+                    grantSession = true
+                } else {
+                    grantSession = false
+                }
+
+                if let confirmHandler {
+                    let decision = await confirmHandler(request)
+                    if Task.isCancelled || self.isResolved {
+                        return
+                    }
+                    switch decision {
+                    case .deny(let reason):
+                        self.resolve(with: .denied(reason))
+                        return
+                    case .approveOnce:
+                        grantSession = false
+                    case .approveForSession:
+                        if case .requireApprovalPerSession = request.policy {
+                            grantSession = true
+                        } else {
+                            grantSession = false
+                        }
+                    }
+                }
+
+                if biometricEnabled {
+                    if Task.isCancelled || self.isResolved {
+                        return
+                    }
+                    let reason = LocalAuthApprovalGate.biometricReason(for: request, grantSession: grantSession)
+                    let authResult = await authenticator.evaluate(reason: reason)
+                    if Task.isCancelled || self.isResolved {
+                        return
+                    }
+                    switch authResult {
+                    case .authenticated:
+                        self.resolve(with: .approved(grantSession: grantSession))
+                    case .denied(let denial):
+                        self.resolve(with: .denied(denial))
+                    }
+                    return
+                }
+
+                self.resolve(with: .approved(grantSession: grantSession))
+            }
+
+            let timer = Task.detached(priority: .userInitiated) { [weak self] in
+                do {
+                    try await Task.sleep(for: timeout)
+                } catch {
+                    return
+                }
+                self?.resolve(with: .denied(.timedOut))
+            }
+
+            let alreadyResolved: Bool
+            lock.lock()
+            if self.outcome != nil {
+                alreadyResolved = true
+            } else {
+                self.workerTask = worker
+                self.timeoutTask = timer
+                alreadyResolved = false
+            }
+            lock.unlock()
+
+            if alreadyResolved {
+                worker.cancel()
+                timer.cancel()
+            }
+        }
+
+        func waitForOutcome() async -> PromptOutcome {
+            await withCheckedContinuation { continuation in
+                let existing: PromptOutcome?
+                lock.lock()
+                if let resolved = self.outcome {
+                    existing = resolved
+                } else {
+                    self.continuation = continuation
+                    existing = nil
+                }
+                lock.unlock()
+
+                if let existing {
+                    continuation.resume(returning: existing)
+                }
+            }
+        }
+
+        func resolve(with newOutcome: PromptOutcome) {
+            let cont: CheckedContinuation<PromptOutcome, Never>?
+            let worker: Task<Void, Never>?
+            let timer: Task<Void, Never>?
+            let shouldEmitFinished: Bool
+
+            lock.lock()
+            if self.outcome != nil {
+                lock.unlock()
+                return
+            }
+            self.outcome = newOutcome
+            cont = self.continuation
+            self.continuation = nil
+            worker = self.workerTask
+            self.workerTask = nil
+            timer = self.timeoutTask
+            self.timeoutTask = nil
+            if !self.didEmitFinished {
+                self.didEmitFinished = true
+                shouldEmitFinished = true
+            } else {
+                shouldEmitFinished = false
+            }
+            lock.unlock()
+
+            worker?.cancel()
+            timer?.cancel()
+            if shouldEmitFinished {
+                onEvent(.promptFinished(id: id))
+            }
+            cont?.resume(returning: newOutcome)
+        }
+
+        func cancelSuperseded() {
+            resolve(with: .denied(.userRejected))
+        }
+    }
+
+    private struct ActivePrompt: Sendable {
+        let controller: PromptController
+        let decisionTask: Task<ApprovalDecision, Never>
     }
 
     private let clock: any VaultClock
@@ -223,7 +422,8 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
     private let onEvent: @Sendable (ApprovalPromptEvent) -> Void
 
     private var sessions: [SessionKey: ActiveApprovalSession] = [:]
-    private var inFlightPrompts: [SessionKey: InFlightPrompt] = [:]
+    private var activePrompts: [UUID: ActivePrompt] = [:]
+    private var coalescedSessionPrompts: [CoalesceKey: UUID] = [:]
     private var globalRevocationGeneration: UInt64 = 0
     private var poolRevocationGenerations: [PoolID: UInt64] = [:]
 
@@ -243,6 +443,12 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         self.onEvent = onEvent
     }
 
+    deinit {
+        for entry in activePrompts.values {
+            entry.controller.cancelSuperseded()
+        }
+    }
+
     func authorize(_ request: AccessApprovalRequest) async -> ApprovalDecision {
         switch request.policy {
         case .hidden:
@@ -253,86 +459,115 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             break
         }
 
-        let now = clock.now()
-        pruneExpiredSessions(at: now)
+        while true {
+            let now = clock.now()
+            pruneExpiredSessions(at: now)
 
-        let sessionKey = SessionKey(poolID: request.poolID, grantKey: request.peer.grantKey)
-        if case .requireApprovalPerSession = request.policy,
-           let existing = sessions[sessionKey],
-           existing.isValid(at: now) {
-            return .approvedByCachedSession(existing.id, expiresAt: existing.expiresAt)
-        }
+            let sessionKey = SessionKey(poolID: request.poolID, grantKey: request.peer.grantKey)
+            let coalesceKey: CoalesceKey?
+            if case .requireApprovalPerSession = request.policy {
+                if let existing = sessions[sessionKey], existing.isValid(at: now) {
+                    return .approvedByCachedSession(existing.id, expiresAt: existing.expiresAt)
+                }
+                coalesceKey = CoalesceKey(
+                    poolID: request.poolID,
+                    grantKey: request.peer.grantKey,
+                    operationDescription: request.operationDescription,
+                    reportedKeyHint: request.reportedKeyHint,
+                    exhaustionReason: request.exhaustionReason
+                )
+            } else {
+                coalesceKey = nil
+            }
 
-        let generationSnapshot = currentGenerations(for: request.poolID)
-        if let inFlight = inFlightPrompts[sessionKey],
-           inFlight.policy == request.policy,
-           inFlight.generation == generationSnapshot {
-            return await inFlight.task.value
-        }
+            let generationSnapshot = currentGenerations(for: request.poolID)
+            if let coalesceKey,
+               let inFlightID = coalescedSessionPrompts[coalesceKey],
+               let inFlight = activePrompts[inFlightID],
+               inFlight.controller.canCoalesce,
+               inFlight.controller.policy == request.policy,
+               inFlight.controller.generation == generationSnapshot {
+                let coalescedDecision = await inFlight.decisionTask.value
+                if case .approvedByUser(session: nil) = coalescedDecision {
+                    continue
+                }
+                return coalescedDecision
+            }
 
-        let promptID = UUID()
-        let timeout = promptTimeout
-        let biometric = biometricEnabled
-        let auth = authenticator
-        let confirm = confirmHandler
-        let eventHandler = onEvent
-        let sessionDuration = sessionDuration(for: request.policy)
+            let promptID = UUID()
+            let timeout = promptTimeout
+            let biometric = biometricEnabled
+            let auth = authenticator
+            let confirm = confirmHandler
+            let eventHandler = onEvent
+            let sessionDuration = sessionDuration(for: request.policy)
 
-        let notice = PendingApprovalNotice(
-            id: promptID,
-            poolID: request.poolID,
-            poolSlug: request.poolSlug,
-            peer: request.peer,
-            operationDescription: request.operationDescription,
-            reportedKeyHint: request.reportedKeyHint,
-            exhaustionReason: request.exhaustionReason,
-            sessionDuration: sessionDuration,
-            requestedAt: now
-        )
+            let notice = PendingApprovalNotice(
+                id: promptID,
+                poolID: request.poolID,
+                poolSlug: request.poolSlug,
+                peer: request.peer,
+                operationDescription: request.operationDescription,
+                reportedKeyHint: request.reportedKeyHint,
+                exhaustionReason: request.exhaustionReason,
+                sessionDuration: sessionDuration,
+                requestedAt: now
+            )
 
-        let confirmRequest = ApprovalConfirmationRequest(
-            id: promptID,
-            poolID: request.poolID,
-            poolSlug: request.poolSlug,
-            poolDisplayName: request.poolDisplayName,
-            policy: request.policy,
-            peer: request.peer,
-            operationDescription: request.operationDescription,
-            reportedKeyHint: request.reportedKeyHint,
-            exhaustionReason: request.exhaustionReason,
-            sessionDuration: sessionDuration,
-            requestedAt: now
-        )
+            let confirmRequest = ApprovalConfirmationRequest(
+                id: promptID,
+                poolID: request.poolID,
+                poolSlug: request.poolSlug,
+                poolDisplayName: request.poolDisplayName,
+                policy: request.policy,
+                peer: request.peer,
+                operationDescription: request.operationDescription,
+                reportedKeyHint: request.reportedKeyHint,
+                exhaustionReason: request.exhaustionReason,
+                sessionDuration: sessionDuration,
+                requestedAt: now
+            )
 
-        let task = Task.detached(priority: .userInitiated) { [weak self] () -> ApprovalDecision in
+            let controller = PromptController(
+                id: promptID,
+                poolID: request.poolID,
+                policy: request.policy,
+                coalesceKey: coalesceKey,
+                generation: generationSnapshot,
+                onEvent: eventHandler
+            )
+
+            let decisionTask = Task.detached(priority: .userInitiated) { [weak self] () -> ApprovalDecision in
+                let outcome = await controller.waitForOutcome()
+                guard let self else {
+                    return .denied(.userRejected)
+                }
+                return await self.finalizePrompt(
+                    sessionKey: sessionKey,
+                    coalesceKey: coalesceKey,
+                    promptID: promptID,
+                    generationBefore: generationSnapshot,
+                    request: request,
+                    outcome: outcome
+                )
+            }
+
+            activePrompts[promptID] = ActivePrompt(controller: controller, decisionTask: decisionTask)
+            if let coalesceKey {
+                coalescedSessionPrompts[coalesceKey] = promptID
+            }
+
             eventHandler(.promptStarted(notice))
-            let outcome = await Self.runPromptWithTimeout(
+            controller.start(
                 request: confirmRequest,
                 timeout: timeout,
                 biometricEnabled: biometric,
                 authenticator: auth,
                 confirmHandler: confirm
             )
-            eventHandler(.promptFinished(id: promptID))
-            guard let self else {
-                return .denied(.userRejected)
-            }
-            return await self.finalizePrompt(
-                key: sessionKey,
-                promptID: promptID,
-                generationBefore: generationSnapshot,
-                request: request,
-                outcome: outcome
-            )
-        }
 
-        inFlightPrompts[sessionKey] = InFlightPrompt(
-            id: promptID,
-            policy: request.policy,
-            generation: generationSnapshot,
-            task: task
-        )
-        return await task.value
+            return await decisionTask.value
+        }
     }
 
     func activeSessions() async -> [ActiveApprovalSession] {
@@ -341,25 +576,42 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
     }
 
     func revokeSessions(for poolID: PoolID?) async {
+        let supersededControllers: [PromptController]
         if let poolID {
             poolRevocationGenerations[poolID, default: 0] &+= 1
             sessions = sessions.filter { $0.key.poolID != poolID }
+            supersededControllers = activePrompts.values
+                .filter { $0.controller.poolID == poolID }
+                .map(\.controller)
         } else {
             globalRevocationGeneration &+= 1
             sessions.removeAll()
+            supersededControllers = Array(activePrompts.values.map(\.controller))
         }
+
+        for controller in supersededControllers {
+            activePrompts.removeValue(forKey: controller.id)
+            if let coalesceKey = controller.coalesceKey,
+               coalescedSessionPrompts[coalesceKey] == controller.id {
+                coalescedSessionPrompts.removeValue(forKey: coalesceKey)
+            }
+            controller.cancelSuperseded()
+        }
+
         onEvent(.sessionsChanged(sortedSessions()))
     }
 
     private func finalizePrompt(
-        key: SessionKey,
+        sessionKey: SessionKey,
+        coalesceKey: CoalesceKey?,
         promptID: UUID,
         generationBefore: (global: UInt64, pool: UInt64),
         request: AccessApprovalRequest,
         outcome: PromptOutcome
     ) -> ApprovalDecision {
-        if inFlightPrompts[key]?.id == promptID {
-            inFlightPrompts.removeValue(forKey: key)
+        activePrompts.removeValue(forKey: promptID)
+        if let coalesceKey, coalescedSessionPrompts[coalesceKey] == promptID {
+            coalescedSessionPrompts.removeValue(forKey: coalesceKey)
         }
 
         switch outcome {
@@ -383,7 +635,7 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
                     grantedAt: grantedAt,
                     expiresAt: grantedAt.addingTimeInterval(duration.timeInterval)
                 )
-                sessions[key] = session
+                sessions[sessionKey] = session
                 pruneExpiredSessions(at: grantedAt)
                 onEvent(.sessionsChanged(sortedSessions()))
                 return .approvedByUser(session: session)
@@ -419,80 +671,6 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             return duration
         }
         return nil
-    }
-
-    private static func runPromptWithTimeout(
-        request: ApprovalConfirmationRequest,
-        timeout: Duration,
-        biometricEnabled: Bool,
-        authenticator: any BiometricAuthenticator,
-        confirmHandler: ApprovalConfirmHandler?
-    ) async -> PromptOutcome {
-        if confirmHandler == nil && !biometricEnabled {
-            return .denied(.authenticationUnavailable("Interactive approval is disabled"))
-        }
-
-        return await withTaskGroup(of: PromptOutcome.self) { group in
-            group.addTask {
-                var grantSession: Bool
-                if case .requireApprovalPerSession = request.policy {
-                    grantSession = true
-                } else {
-                    grantSession = false
-                }
-
-                if let confirmHandler {
-                    let decision = await confirmHandler(request)
-                    if Task.isCancelled {
-                        return .denied(.timedOut)
-                    }
-                    switch decision {
-                    case .deny(let reason):
-                        return .denied(reason)
-                    case .approveOnce:
-                        grantSession = false
-                    case .approveForSession:
-                        if case .requireApprovalPerSession = request.policy {
-                            grantSession = true
-                        } else {
-                            grantSession = false
-                        }
-                    }
-                }
-
-                if biometricEnabled {
-                    if Task.isCancelled {
-                        return .denied(.timedOut)
-                    }
-                    let reason = biometricReason(for: request, grantSession: grantSession)
-                    let authResult = await authenticator.evaluate(reason: reason)
-                    switch authResult {
-                    case .authenticated:
-                        return .approved(grantSession: grantSession)
-                    case .denied(let denial):
-                        if Task.isCancelled {
-                            return .denied(.timedOut)
-                        }
-                        return .denied(denial)
-                    }
-                }
-
-                return .approved(grantSession: grantSession)
-            }
-
-            group.addTask {
-                do {
-                    try await Task.sleep(for: timeout)
-                    return .denied(.timedOut)
-                } catch {
-                    return .denied(.userRejected)
-                }
-            }
-
-            let first = await group.next() ?? .denied(.timedOut)
-            group.cancelAll()
-            return first
-        }
     }
 
     private static func biometricReason(

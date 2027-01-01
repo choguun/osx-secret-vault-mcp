@@ -32,7 +32,9 @@ internal actor NDJSONAuditLog: AuditLogStore {
         lineData.append(0x0A)
 
         let path = filePath.rawValue
+        let parentPath = filePath.fileURL.deletingLastPathComponent().path
         var st = stat()
+        var needsParentFsync = false
         if lstat(path, &st) == 0 {
             let fileType = st.st_mode & S_IFMT
             if fileType == S_IFLNK || fileType != S_IFREG {
@@ -40,8 +42,14 @@ internal actor NDJSONAuditLog: AuditLogStore {
             }
             let currentSize = UInt64(max(0, st.st_size))
             if currentSize > 0 && currentSize + UInt64(lineData.count) > maxFileBytes {
-                rotateFiles()
+                if rotateFiles() {
+                    needsParentFsync = true
+                }
             }
+        } else if errno == ENOENT {
+            needsParentFsync = true
+        } else {
+            return
         }
 
         let fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
@@ -50,12 +58,24 @@ internal actor NDJSONAuditLog: AuditLogStore {
         }
         defer { close(fd) }
 
-        _ = fchmod(fd, 0o600)
+        var fdStat = stat()
+        guard fstat(fd, &fdStat) == 0,
+              (fdStat.st_mode & S_IFMT) == S_IFREG
+        else {
+            return
+        }
+
+        if (fdStat.st_mode & 0o777) != 0o600 {
+            _ = fchmod(fd, 0o600)
+        }
         do {
             try AtomicFileWriter.writeAll(lineData, to: fd, path: path)
             try AtomicFileWriter.fsyncDescriptor(fd, path: path)
         } catch {
             return
+        }
+        if needsParentFsync {
+            fsyncParentDirectory(at: parentPath)
         }
     }
 
@@ -94,6 +114,19 @@ internal actor NDJSONAuditLog: AuditLogStore {
                 )
             }
 
+            var fdStat = stat()
+            guard fstat(fd, &fdStat) == 0 else {
+                let err = errno
+                close(fd)
+                throw .storageError(
+                    "fstat failed on audit log \(path): \(String(cString: strerror(err))) (errno \(err))"
+                )
+            }
+            guard (fdStat.st_mode & S_IFMT) == S_IFREG else {
+                close(fd)
+                throw .storageError("Audit log path is not a regular file: \(path)")
+            }
+
             let data: Data
             do {
                 data = try AtomicFileWriter.readAll(from: fd, path: path)
@@ -121,26 +154,40 @@ internal actor NDJSONAuditLog: AuditLogStore {
         return results
     }
 
-    private func rotateFiles() {
+    @discardableResult
+    private func rotateFiles() -> Bool {
         let basePath = filePath.rawValue
         let parentPath = filePath.fileURL.deletingLastPathComponent().path
 
         if maxArchives == 0 {
-            _ = unlink(basePath)
+            if unlink(basePath) != 0 && errno != ENOENT {
+                return false
+            }
         } else {
             let oldestPath = "\(basePath).\(maxArchives)"
-            _ = unlink(oldestPath)
+            if unlink(oldestPath) != 0 && errno != ENOENT {
+                return false
+            }
 
             if maxArchives > 1 {
                 for index in stride(from: maxArchives - 1, through: 1, by: -1) {
                     let src = "\(basePath).\(index)"
                     let dst = "\(basePath).\(index + 1)"
-                    _ = rename(src, dst)
+                    if rename(src, dst) != 0 && errno != ENOENT {
+                        return false
+                    }
                 }
             }
-            _ = rename(basePath, "\(basePath).1")
+            if rename(basePath, "\(basePath).1") != 0 && errno != ENOENT {
+                return false
+            }
         }
 
+        fsyncParentDirectory(at: parentPath)
+        return true
+    }
+
+    private func fsyncParentDirectory(at parentPath: String) {
         let parentFD = open(parentPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         if parentFD >= 0 {
             _ = try? AtomicFileWriter.fsyncDescriptor(parentFD, path: parentPath)

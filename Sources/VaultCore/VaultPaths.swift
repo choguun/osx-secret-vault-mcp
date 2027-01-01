@@ -83,7 +83,9 @@ public struct VaultPaths: Equatable, Hashable, Sendable {
             }
             let fallbackDir = URL(fileURLWithPath: "/tmp", isDirectory: true)
                 .appendingPathComponent(dirName, isDirectory: true)
-            try ensureSecureDirectory(at: fallbackDir)
+            if prepareDirectories {
+                try ensureSecureDirectory(at: fallbackDir)
+            }
 
             let candidate: AbsoluteFilePath
             do {

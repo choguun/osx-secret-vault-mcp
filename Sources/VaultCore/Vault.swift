@@ -21,10 +21,32 @@ internal struct VaultDependencies: Sendable {
 public actor Vault {
     public static let defaultKeychainServiceName = "com.choguun.osx-secret-vault-mcp.key.v1"
 
+    private struct EnvTargetSignature: Equatable, Hashable, Sendable {
+        let id: UUID
+        let filePath: AbsoluteFilePath
+        let variableName: EnvVarName
+        let format: EnvFileFormat
+
+        init(_ target: EnvSyncTarget) {
+            self.id = target.id
+            self.filePath = target.filePath
+            self.variableName = target.variableName
+            self.format = target.format
+        }
+    }
+
+    private struct SecretSyncHint: Sendable {
+        let epoch: RotationEpoch
+        let keyID: KeyID
+        let secret: SecretMaterial
+    }
+
     private let dependencies: VaultDependencies
     private var pools: [SecretPool]
     private var reconciliationReport: ReconciliationReport
     private var snapshotSubscribers: [UUID: AsyncStream<VaultSnapshot>.Continuation] = [:]
+    private var inFlightEnvSyncPools: Set<PoolID> = []
+    private var pendingEnvSyncPools: Set<PoolID> = []
 
     public static func live(
         appSupportDirectory: URL? = nil,
@@ -318,12 +340,13 @@ public actor Vault {
         }
 
         if activeKeyChanged && !updatedPool.envSyncTargets.isEmpty {
-            await syncEnvTargets(
+            await syncEnvTargetsForPool(
                 poolID: poolID,
-                expectedEpoch: updatedPool.epoch,
-                keyID: keyID,
-                secret: secret,
-                at: now
+                initialSecretHint: SecretSyncHint(
+                    epoch: updatedPool.epoch,
+                    keyID: keyID,
+                    secret: secret
+                )
             )
         }
 
@@ -409,8 +432,20 @@ public actor Vault {
             throw error.asVaultError(keyID: keyID)
         }
 
+        var candidatePool = pools[poolIndex]
+        if let slotIndex = candidatePool.slots.firstIndex(where: { $0.id == keyID }),
+           case .missingFromKeychain(_, let prior) = candidatePool.slots[slotIndex].availability {
+            switch prior {
+            case .coolingDown(_, let until, _, _) where now >= until:
+                candidatePool.slots[slotIndex].availability = .healthy
+                candidatePool.slots[slotIndex].lastCooldownEndedAt = until
+            default:
+                candidatePool.slots[slotIndex].availability = prior.keyAvailability
+            }
+        }
+
         let (updatedPool, activeKeyChanged) = try PoolStateMachine.replaceKeyFingerprint(
-            in: pools[poolIndex],
+            in: candidatePool,
             keyID: keyID,
             fingerprint: fingerprint,
             resetAvailability: resetAvailability,
@@ -431,12 +466,13 @@ public actor Vault {
 
         if activeKeyChanged && !updatedPool.envSyncTargets.isEmpty {
             if updatedPool.activeKeyID == keyID {
-                await syncEnvTargets(
+                await syncEnvTargetsForPool(
                     poolID: poolID,
-                    expectedEpoch: updatedPool.epoch,
-                    keyID: keyID,
-                    secret: secret,
-                    at: now
+                    initialSecretHint: SecretSyncHint(
+                        epoch: updatedPool.epoch,
+                        keyID: keyID,
+                        secret: secret
+                    )
                 )
             } else {
                 await syncCurrentActiveKeyToEnvTargets(poolID: poolID)
@@ -678,7 +714,7 @@ public actor Vault {
             )
             var nextPools = pools
             nextPools[poolIndex] = markedPool
-            try? dependencies.stateStore.save(nextPools)
+            try dependencies.stateStore.save(nextPools)
             pools = nextPools
             if activeKeyChanged && !markedPool.envSyncTargets.isEmpty {
                 await syncCurrentActiveKeyToEnvTargets(poolID: poolID)
@@ -822,56 +858,46 @@ public actor Vault {
         slug: PoolSlug,
         caller: CallerIdentity
     ) async throws(VaultError) -> ActiveSecretLease {
-        guard let initialPool = pools.first(where: { $0.slug == slug }),
-              initialPool.accessPolicy.isVisibleToMCP
-        else {
-            throw .poolNotFound(slug)
-        }
-
-        let poolID = initialPool.id
-        let capturedSlug = initialPool.slug
-        let capturedDisplayName = initialPool.displayName
-        let capturedPolicy = initialPool.accessPolicy
-
-        if case .mcpAgent(let peer) = caller {
-            try await authorizeMCPCall(
-                request: AccessApprovalRequest(
-                    poolID: poolID,
-                    poolSlug: capturedSlug,
-                    poolDisplayName: capturedDisplayName,
-                    policy: capturedPolicy,
-                    peer: peer,
-                    operationDescription: "get_secret",
-                    reportedKeyHint: nil,
-                    exhaustionReason: nil
-                ),
-                caller: caller,
-                keyID: nil,
-                keyFingerprint: nil
-            )
-        }
-
-        guard let postIndex = pools.firstIndex(where: { $0.id == poolID }),
-              pools[postIndex].accessPolicy.isVisibleToMCP
-        else {
-            throw .poolNotFound(slug)
-        }
+        let (postIndex, poolID, _) = try await authorizeAndLocatePool(
+            slug: slug,
+            caller: caller,
+            operationDescription: "get_secret",
+            keyID: nil,
+            exhaustionReason: nil
+        )
 
         let maxAttempts = max(1, pools[postIndex].slots.count + 1)
         var anyEnvSyncNeeded = false
 
         for _ in 0..<maxAttempts {
             guard let currentIndex = pools.firstIndex(where: { $0.id == poolID }),
-                  pools[currentIndex].accessPolicy.isVisibleToMCP
+                  pools[currentIndex].accessPolicy.isVisibleToMCP,
+                  pools[currentIndex].slug == slug
             else {
                 throw .poolNotFound(slug)
             }
 
             let now = dependencies.clock.now()
-            let (resolvedPool, activeSlot, activeKeyChanged) = try PoolStateMachine.resolveActiveForRead(
-                pool: pools[currentIndex],
-                at: now
-            )
+            let resolvedPool: SecretPool
+            let activeSlot: KeySlot
+            let activeKeyChanged: Bool
+            do {
+                (resolvedPool, activeSlot, activeKeyChanged) = try PoolStateMachine.resolveActiveForRead(
+                    pool: pools[currentIndex],
+                    at: now
+                )
+            } catch {
+                if anyEnvSyncNeeded, !pools[currentIndex].envSyncTargets.isEmpty {
+                    switch error {
+                    case .poolAllUnavailable, .poolAllExhausted:
+                        try markAllEnvTargetsSkippedExhausted(poolID: poolID)
+                        broadcastSnapshot()
+                    default:
+                        break
+                    }
+                }
+                throw error
+            }
 
             let secret: SecretMaterial
             do {
@@ -901,12 +927,13 @@ public actor Vault {
             }
 
             if (activeKeyChanged || anyEnvSyncNeeded) && !resolvedPool.envSyncTargets.isEmpty {
-                await syncEnvTargets(
+                await syncEnvTargetsForPool(
                     poolID: poolID,
-                    expectedEpoch: resolvedPool.epoch,
-                    keyID: activeSlot.id,
-                    secret: secret,
-                    at: now
+                    initialSecretHint: SecretSyncHint(
+                        epoch: resolvedPool.epoch,
+                        keyID: activeSlot.id,
+                        secret: secret
+                    )
                 )
             }
 
@@ -937,6 +964,12 @@ public actor Vault {
             )
         }
 
+        if anyEnvSyncNeeded,
+           let finalPool = pools.first(where: { $0.id == poolID }),
+           !finalPool.envSyncTargets.isEmpty {
+            try markAllEnvTargetsSkippedExhausted(poolID: poolID)
+            broadcastSnapshot()
+        }
         throw .poolAllUnavailable(slug)
     }
 
@@ -949,41 +982,13 @@ public actor Vault {
         reason: ExhaustionReason = .quotaExceeded,
         caller: CallerIdentity
     ) async throws(VaultError) -> QuotaRotationOutcome {
-        guard let initialPool = pools.first(where: { $0.slug == slug }),
-              initialPool.accessPolicy.isVisibleToMCP
-        else {
-            throw .poolNotFound(slug)
-        }
-
-        let poolID = initialPool.id
-        let capturedSlug = initialPool.slug
-        let capturedDisplayName = initialPool.displayName
-        let capturedPolicy = initialPool.accessPolicy
-        let capturedKeyHint = initialPool.slots.first(where: { $0.id == keyID })?.fingerprint
-
-        if case .mcpAgent(let peer) = caller {
-            try await authorizeMCPCall(
-                request: AccessApprovalRequest(
-                    poolID: poolID,
-                    poolSlug: capturedSlug,
-                    poolDisplayName: capturedDisplayName,
-                    policy: capturedPolicy,
-                    peer: peer,
-                    operationDescription: "report_quota_exhausted",
-                    reportedKeyHint: capturedKeyHint,
-                    exhaustionReason: reason
-                ),
-                caller: caller,
-                keyID: keyID,
-                keyFingerprint: capturedKeyHint
-            )
-        }
-
-        guard let postIndex = pools.firstIndex(where: { $0.id == poolID }),
-              pools[postIndex].accessPolicy.isVisibleToMCP
-        else {
-            throw .poolNotFound(slug)
-        }
+        let (postIndex, poolID, capturedKeyHint) = try await authorizeAndLocatePool(
+            slug: slug,
+            caller: caller,
+            operationDescription: "report_quota_exhausted",
+            keyID: keyID,
+            exhaustionReason: reason
+        )
 
         let now = dependencies.clock.now()
         let decision = try PoolStateMachine.reportQuotaExhausted(
@@ -996,6 +1001,7 @@ public actor Vault {
             at: now
         )
 
+        let poolsBeforeMutation = pools
         if decision.updatedPool != pools[postIndex] {
             var nextPools = pools
             nextPools[postIndex] = decision.updatedPool
@@ -1003,68 +1009,75 @@ public actor Vault {
             pools = nextPools
         }
 
-        switch decision.kind {
-        case .allExhausted(let reportedKeyID, let nextRecoveryAt, let coolingDownCount):
-            if decision.activeKeyChanged && !pools[postIndex].envSyncTargets.isEmpty {
-                try markAllEnvTargetsSkippedExhausted(poolID: poolID)
-            }
-            let currentPool = pools.first(where: { $0.id == poolID }) ?? decision.updatedPool
-            await dependencies.auditLog.append(
-                AuditEvent(
-                    timestamp: now,
-                    caller: caller,
-                    poolID: poolID,
-                    poolSlug: currentPool.slug,
-                    keyID: reportedKeyID,
-                    keyFingerprint: capturedKeyHint,
-                    epoch: currentPool.epoch,
-                    action: .quotaPoolExhausted,
-                    outcome: .exhausted,
-                    detail: reason.rawValue
+        do {
+            switch decision.kind {
+            case .allExhausted(let reportedKeyID, let nextRecoveryAt, let coolingDownCount):
+                if decision.activeKeyChanged && !pools[postIndex].envSyncTargets.isEmpty {
+                    try markAllEnvTargetsSkippedExhausted(poolID: poolID)
+                }
+                let currentPool = pools.first(where: { $0.id == poolID }) ?? decision.updatedPool
+                await dependencies.auditLog.append(
+                    AuditEvent(
+                        timestamp: now,
+                        caller: caller,
+                        poolID: poolID,
+                        poolSlug: currentPool.slug,
+                        keyID: reportedKeyID,
+                        keyFingerprint: capturedKeyHint,
+                        epoch: currentPool.epoch,
+                        action: .quotaPoolExhausted,
+                        outcome: .exhausted,
+                        detail: reason.rawValue
+                    )
                 )
-            )
-            broadcastSnapshot()
-            return .poolExhausted(
-                reportedKeyID: reportedKeyID,
-                nextRecoveryAt: nextRecoveryAt,
-                coolingDownCount: coolingDownCount
-            )
+                broadcastSnapshot()
+                return .poolExhausted(
+                    reportedKeyID: reportedKeyID,
+                    nextRecoveryAt: nextRecoveryAt,
+                    coolingDownCount: coolingDownCount
+                )
 
-        case .rotated(let previousKeyID, let activeKeyID, _):
-            return try await completeQuotaOutcomeWithSecret(
-                poolID: poolID,
-                preferredKeyID: activeKeyID,
-                activeKeyChanged: decision.activeKeyChanged,
-                caller: caller,
-                now: now,
-                reportedKeyID: previousKeyID,
-                reason: reason,
-                outcomeKind: .rotated(previousKeyID: previousKeyID)
-            )
+            case .rotated(let previousKeyID, let activeKeyID, _):
+                return try await completeQuotaOutcomeWithSecret(
+                    poolID: poolID,
+                    preferredKeyID: activeKeyID,
+                    activeKeyChanged: decision.activeKeyChanged,
+                    caller: caller,
+                    now: now,
+                    reportedKeyID: previousKeyID,
+                    reason: reason,
+                    outcomeKind: .rotated(previousKeyID: previousKeyID)
+                )
 
-        case .alreadyRotated(let reportedKeyID, let activeKeyID, _):
-            return try await completeQuotaOutcomeWithSecret(
-                poolID: poolID,
-                preferredKeyID: activeKeyID,
-                activeKeyChanged: decision.activeKeyChanged,
-                caller: caller,
-                now: now,
-                reportedKeyID: reportedKeyID,
-                reason: reason,
-                outcomeKind: .alreadyRotated(reportedKeyID: reportedKeyID)
-            )
+            case .alreadyRotated(let reportedKeyID, let activeKeyID, _):
+                return try await completeQuotaOutcomeWithSecret(
+                    poolID: poolID,
+                    preferredKeyID: activeKeyID,
+                    activeKeyChanged: decision.activeKeyChanged,
+                    caller: caller,
+                    now: now,
+                    reportedKeyID: reportedKeyID,
+                    reason: reason,
+                    outcomeKind: .alreadyRotated(reportedKeyID: reportedKeyID)
+                )
 
-        case .staleEpoch(let reportedKeyID, let activeKeyID, _):
-            return try await completeQuotaOutcomeWithSecret(
-                poolID: poolID,
-                preferredKeyID: activeKeyID,
-                activeKeyChanged: decision.activeKeyChanged,
-                caller: caller,
-                now: now,
-                reportedKeyID: reportedKeyID,
-                reason: reason,
-                outcomeKind: .staleEpoch(reportedKeyID: reportedKeyID)
-            )
+            case .staleEpoch(let reportedKeyID, let activeKeyID, _):
+                return try await completeQuotaOutcomeWithSecret(
+                    poolID: poolID,
+                    preferredKeyID: activeKeyID,
+                    activeKeyChanged: decision.activeKeyChanged,
+                    caller: caller,
+                    now: now,
+                    reportedKeyID: reportedKeyID,
+                    reason: reason,
+                    outcomeKind: .staleEpoch(reportedKeyID: reportedKeyID)
+                )
+            }
+        } catch {
+            if pools != poolsBeforeMutation {
+                broadcastSnapshot()
+            }
+            throw error
         }
     }
 
@@ -1128,12 +1141,13 @@ public actor Vault {
         if (activeKeyChanged || promotedFallback),
            let pool = pools.first(where: { $0.id == poolID }),
            !pool.envSyncTargets.isEmpty {
-            await syncEnvTargets(
+            await syncEnvTargetsForPool(
                 poolID: poolID,
-                expectedEpoch: pool.epoch,
-                keyID: activeSlot.id,
-                secret: secret,
-                at: now
+                initialSecretHint: SecretSyncHint(
+                    epoch: pool.epoch,
+                    keyID: activeSlot.id,
+                    secret: secret
+                )
             )
         }
 
@@ -1254,16 +1268,155 @@ public actor Vault {
         return nil
     }
 
+    private func authorizeAndLocatePool(
+        slug: PoolSlug,
+        caller: CallerIdentity,
+        operationDescription: String,
+        keyID: KeyID?,
+        exhaustionReason: ExhaustionReason?
+    ) async throws(VaultError) -> (poolIndex: Int, poolID: PoolID, keyHint: KeyFingerprint?) {
+        guard let initialIndex = pools.firstIndex(where: { $0.slug == slug }),
+              pools[initialIndex].accessPolicy.isVisibleToMCP
+        else {
+            throw .poolNotFound(slug)
+        }
+
+        let poolID = pools[initialIndex].id
+        let initialKeyHint = keyID.flatMap { id in
+            pools[initialIndex].slots.first(where: { $0.id == id })?.fingerprint
+        }
+
+        guard case .mcpAgent(let peer) = caller else {
+            return (initialIndex, poolID, initialKeyHint)
+        }
+
+        let maxAuthAttempts = 2
+        for attempt in 0..<maxAuthAttempts {
+            guard let preIndex = pools.firstIndex(where: { $0.id == poolID }),
+                  pools[preIndex].accessPolicy.isVisibleToMCP,
+                  pools[preIndex].slug == slug
+            else {
+                throw .poolNotFound(slug)
+            }
+
+            let capturedPool = pools[preIndex]
+            let capturedPolicy = capturedPool.accessPolicy
+            let currentKeyHint = keyID.flatMap { id in
+                capturedPool.slots.first(where: { $0.id == id })?.fingerprint
+            }
+
+            let decision = try await authorizeMCPCall(
+                request: AccessApprovalRequest(
+                    poolID: poolID,
+                    poolSlug: capturedPool.slug,
+                    poolDisplayName: capturedPool.displayName,
+                    policy: capturedPolicy,
+                    peer: peer,
+                    operationDescription: operationDescription,
+                    reportedKeyHint: currentKeyHint,
+                    exhaustionReason: exhaustionReason
+                ),
+                caller: caller,
+                keyID: keyID,
+                keyFingerprint: currentKeyHint
+            )
+
+            guard let postIndex = pools.firstIndex(where: { $0.id == poolID }),
+                  pools[postIndex].accessPolicy.isVisibleToMCP,
+                  pools[postIndex].slug == slug
+            else {
+                throw .poolNotFound(slug)
+            }
+
+            let currentPolicy = pools[postIndex].accessPolicy
+            if isDecisionSatisfying(decision, capturedPolicy: capturedPolicy, currentPolicy: currentPolicy) {
+                let latestKeyHint = keyID.flatMap { id in
+                    pools[postIndex].slots.first(where: { $0.id == id })?.fingerprint
+                }
+                return (postIndex, poolID, latestKeyHint)
+            }
+
+            if attempt + 1 >= maxAuthAttempts {
+                await dependencies.auditLog.append(
+                    AuditEvent(
+                        timestamp: dependencies.clock.now(),
+                        caller: caller,
+                        poolID: poolID,
+                        poolSlug: pools[postIndex].slug,
+                        keyID: keyID,
+                        keyFingerprint: currentKeyHint,
+                        action: .approvalDenied,
+                        outcome: .denied,
+                        detail: "policy_tightened_during_approval"
+                    )
+                )
+                throw .approvalDenied(.userRejected)
+            }
+        }
+
+        throw .approvalDenied(.userRejected)
+    }
+
+    private func isDecisionSatisfying(
+        _ decision: ApprovalDecision,
+        capturedPolicy: MCPAccessPolicy,
+        currentPolicy: MCPAccessPolicy
+    ) -> Bool {
+        switch currentPolicy {
+        case .hidden:
+            return false
+        case .autoApprove:
+            switch decision {
+            case .approvedAuto, .approvedByCachedSession, .approvedByUser:
+                return true
+            case .denied:
+                return false
+            }
+        case .requireApprovalPerSession(let currentDuration):
+            switch capturedPolicy {
+            case .autoApprove, .hidden:
+                return false
+            case .requireApprovalEachTime:
+                if case .approvedByUser = decision {
+                    return true
+                }
+                return false
+            case .requireApprovalPerSession(let capturedDuration):
+                if currentDuration < capturedDuration {
+                    switch decision {
+                    case .approvedByUser(session: nil):
+                        return true
+                    case .approvedByCachedSession, .approvedByUser, .approvedAuto, .denied:
+                        return false
+                    }
+                }
+                switch decision {
+                case .approvedByCachedSession, .approvedByUser:
+                    return true
+                case .approvedAuto, .denied:
+                    return false
+                }
+            }
+        case .requireApprovalEachTime:
+            guard case .requireApprovalEachTime = capturedPolicy,
+                  case .approvedByUser = decision
+            else {
+                return false
+            }
+            return true
+        }
+    }
+
     private func authorizeMCPCall(
         request: AccessApprovalRequest,
         caller: CallerIdentity,
         keyID: KeyID?,
         keyFingerprint: KeyFingerprint?
-    ) async throws(VaultError) {
+    ) async throws(VaultError) -> ApprovalDecision {
         let decision = await dependencies.approvalGate.authorize(request)
         switch decision {
         case .approvedAuto, .approvedByCachedSession:
-            return
+            return decision
         case .approvedByUser(let session):
             await dependencies.auditLog.append(
                 AuditEvent(
@@ -1278,6 +1431,7 @@ public actor Vault {
                     detail: session == nil ? "once" : "session"
                 )
             )
+            return decision
         case .denied(let reason):
             await dependencies.auditLog.append(
                 AuditEvent(
@@ -1297,138 +1451,240 @@ public actor Vault {
     }
 
     private func syncCurrentActiveKeyToEnvTargets(poolID: PoolID) async {
-        guard let pool = pools.first(where: { $0.id == poolID }),
-              !pool.envSyncTargets.isEmpty
-        else {
+        await syncEnvTargetsForPool(poolID: poolID, initialSecretHint: nil)
+    }
+
+    private func syncEnvTargetsForPool(
+        poolID: PoolID,
+        initialSecretHint: SecretSyncHint?
+    ) async {
+        if inFlightEnvSyncPools.contains(poolID) {
+            pendingEnvSyncPools.insert(poolID)
             return
         }
 
-        let now = dependencies.clock.now()
-        switch PoolStateMachine.readiness(of: pool, at: now) {
-        case .ready(let active, _, _):
-            do {
-                if let resolved = try readActiveSecretWithMissingFallback(
-                    poolID: poolID,
-                    preferredKeyID: active.id,
-                    at: now
-                ), let latestPool = pools.first(where: { $0.id == poolID }) {
-                    await syncEnvTargets(
-                        poolID: poolID,
-                        expectedEpoch: latestPool.epoch,
-                        keyID: resolved.slot.id,
-                        secret: resolved.secret,
-                        at: now
-                    )
-                } else {
-                    try? markAllEnvTargetsSkippedExhausted(poolID: poolID)
-                }
-            } catch {
+        inFlightEnvSyncPools.insert(poolID)
+        defer {
+            inFlightEnvSyncPools.remove(poolID)
+            pendingEnvSyncPools.remove(poolID)
+        }
+
+        var secretHint = initialSecretHint
+
+        while true {
+            pendingEnvSyncPools.remove(poolID)
+
+            guard let pool = pools.first(where: { $0.id == poolID }),
+                  !pool.envSyncTargets.isEmpty
+            else {
                 return
             }
-        case .empty, .allExhausted, .allUnavailable:
-            try? markAllEnvTargetsSkippedExhausted(poolID: poolID)
+
+            let now = dependencies.clock.now()
+            let syncedEpoch: RotationEpoch
+            let syncedActiveKeyID: KeyID?
+            let syncedKeyID: KeyID
+            let secret: SecretMaterial
+            let targets: [EnvSyncTarget]
+
+            if let hint = secretHint,
+               pool.epoch == hint.epoch,
+               pool.activeKeyID == hint.keyID {
+                secretHint = nil
+                syncedEpoch = pool.epoch
+                syncedActiveKeyID = pool.activeKeyID
+                syncedKeyID = hint.keyID
+                secret = hint.secret
+                targets = pool.envSyncTargets
+            } else {
+                secretHint = nil
+                switch PoolStateMachine.readiness(of: pool, at: now) {
+                case .ready(let active, _, _):
+                    let poolsBeforeRead = pools
+                    do {
+                        guard let resolved = try readActiveSecretWithMissingFallback(
+                            poolID: poolID,
+                            preferredKeyID: active.id,
+                            at: now
+                        ) else {
+                            await markSkippedExhaustedOrAuditPersistenceFailure(poolID: poolID)
+                            if !pendingEnvSyncPools.contains(poolID) {
+                                return
+                            }
+                            continue
+                        }
+                        guard let latestPool = pools.first(where: { $0.id == poolID }),
+                              !latestPool.envSyncTargets.isEmpty
+                        else {
+                            return
+                        }
+                        syncedEpoch = latestPool.epoch
+                        syncedActiveKeyID = latestPool.activeKeyID
+                        syncedKeyID = resolved.slot.id
+                        secret = resolved.secret
+                        targets = latestPool.envSyncTargets
+                    } catch {
+                        if pools != poolsBeforeRead {
+                            broadcastSnapshot()
+                        }
+                        return
+                    }
+                case .empty, .allExhausted, .allUnavailable:
+                    await markSkippedExhaustedOrAuditPersistenceFailure(poolID: poolID)
+                    if !pendingEnvSyncPools.contains(poolID) {
+                        return
+                    }
+                    continue
+                }
+            }
+
+            let syncedSignatures = targets.map(EnvTargetSignature.init)
+            var updatedStatuses: [(EnvTargetSignature, EnvSyncStatus)] = []
+            updatedStatuses.reserveCapacity(targets.count)
+            var supersededMidBatch = false
+
+            for target in targets {
+                guard let currentPool = pools.first(where: { $0.id == poolID }) else {
+                    return
+                }
+                if currentPool.epoch != syncedEpoch
+                    || currentPool.activeKeyID != syncedActiveKeyID
+                    || currentPool.envSyncTargets.map(EnvTargetSignature.init) != syncedSignatures {
+                    supersededMidBatch = true
+                    break
+                }
+                let status = await dependencies.envSyncer.sync(
+                    target: target,
+                    keyID: syncedKeyID,
+                    secret: secret,
+                    at: now
+                )
+                updatedStatuses.append((EnvTargetSignature(target), status))
+            }
+
+            if supersededMidBatch {
+                continue
+            }
+
+            guard let postIndex = pools.firstIndex(where: { $0.id == poolID }) else {
+                return
+            }
+
+            let postPool = pools[postIndex]
+            let postSignatures = postPool.envSyncTargets.map(EnvTargetSignature.init)
+            if postPool.epoch != syncedEpoch
+                || postPool.activeKeyID != syncedActiveKeyID
+                || postSignatures != syncedSignatures {
+                continue
+            }
+
+            var workingPool = postPool
+            for (signature, status) in updatedStatuses {
+                guard let matchingTarget = workingPool.envSyncTargets.first(where: { $0.id == signature.id }),
+                      EnvTargetSignature(matchingTarget) == signature
+                else {
+                    continue
+                }
+                workingPool = PoolStateMachine.recordEnvSyncStatus(
+                    in: workingPool,
+                    targetID: signature.id,
+                    status: status
+                )
+            }
+
+            var persisted = true
+            if workingPool != pools[postIndex] {
+                var nextPools = pools
+                nextPools[postIndex] = workingPool
+                do {
+                    try dependencies.stateStore.save(nextPools)
+                    pools = nextPools
+                } catch {
+                    persisted = false
+                    await dependencies.auditLog.append(
+                        AuditEvent(
+                            timestamp: dependencies.clock.now(),
+                            caller: .humanApp,
+                            poolID: poolID,
+                            poolSlug: workingPool.slug,
+                            keyID: syncedKeyID,
+                            epoch: workingPool.epoch,
+                            action: .envSyncFailed,
+                            outcome: .failed,
+                            detail: "state_persist_failed:\(error.localizedDescription)"
+                        )
+                    )
+                }
+            }
+
+            if persisted {
+                for (signature, status) in updatedStatuses {
+                    switch status {
+                    case .synced:
+                        await dependencies.auditLog.append(
+                            AuditEvent(
+                                timestamp: now,
+                                caller: .humanApp,
+                                poolID: poolID,
+                                poolSlug: workingPool.slug,
+                                keyID: syncedKeyID,
+                                epoch: workingPool.epoch,
+                                action: .envSynced,
+                                outcome: .succeeded,
+                                detail: signature.variableName.rawValue
+                            )
+                        )
+                    case .failed(_, let reason):
+                        await dependencies.auditLog.append(
+                            AuditEvent(
+                                timestamp: now,
+                                caller: .humanApp,
+                                poolID: poolID,
+                                poolSlug: workingPool.slug,
+                                keyID: syncedKeyID,
+                                epoch: workingPool.epoch,
+                                action: .envSyncFailed,
+                                outcome: .failed,
+                                detail: "\(signature.variableName.rawValue):\(envFailureDetail(reason))"
+                            )
+                        )
+                    case .unchanged, .pending, .skippedAllExhausted:
+                        break
+                    }
+                }
+            }
+
+            guard let afterPool = pools.first(where: { $0.id == poolID }) else {
+                return
+            }
+            if pendingEnvSyncPools.contains(poolID)
+                || afterPool.epoch != syncedEpoch
+                || afterPool.activeKeyID != syncedActiveKeyID
+                || afterPool.envSyncTargets.map(EnvTargetSignature.init) != syncedSignatures {
+                continue
+            }
+
+            return
         }
     }
 
-    private func syncEnvTargets(
-        poolID: PoolID,
-        expectedEpoch: RotationEpoch,
-        keyID: KeyID,
-        secret: SecretMaterial,
-        at now: Date,
-        depth: Int = 0
-    ) async {
-        guard depth < 2,
-              let pool = pools.first(where: { $0.id == poolID }),
-              pool.epoch == expectedEpoch,
-              pool.activeKeyID == keyID
-        else {
-            return
-        }
-        let targets = pool.envSyncTargets
-        guard !targets.isEmpty else {
-            return
-        }
-
-        var updatedStatuses: [(UUID, EnvVarName, EnvSyncStatus)] = []
-        updatedStatuses.reserveCapacity(targets.count)
-        for target in targets {
-            let status = await dependencies.envSyncer.sync(
-                target: target,
-                keyID: keyID,
-                secret: secret,
-                at: now
-            )
-            updatedStatuses.append((target.id, target.variableName, status))
-        }
-
-        guard let postIndex = pools.firstIndex(where: { $0.id == poolID }) else {
-            return
-        }
-
-        // If another rotation advanced the pool while awaiting disk sync, re-sync the current active key so disk converges.
-        if pools[postIndex].activeKeyID != keyID || pools[postIndex].epoch != expectedEpoch {
-            if let newerActiveID = pools[postIndex].activeKeyID,
-               let newerSecret = try? dependencies.keychain.read(for: newerActiveID) {
-                let newerEpoch = pools[postIndex].epoch
-                await syncEnvTargets(
-                    poolID: poolID,
-                    expectedEpoch: newerEpoch,
-                    keyID: newerActiveID,
-                    secret: newerSecret,
-                    at: dependencies.clock.now(),
-                    depth: depth + 1
-                )
-            }
-            return
-        }
-
-        var workingPool = pools[postIndex]
-        for (targetID, _, status) in updatedStatuses {
-            workingPool = PoolStateMachine.recordEnvSyncStatus(
-                in: workingPool,
-                targetID: targetID,
-                status: status
-            )
-        }
-        var nextPools = pools
-        nextPools[postIndex] = workingPool
-        if (try? dependencies.stateStore.save(nextPools)) != nil {
-            pools = nextPools
-        }
-
-        for (_, variableName, status) in updatedStatuses {
-            switch status {
-            case .synced:
+    private func markSkippedExhaustedOrAuditPersistenceFailure(poolID: PoolID) async {
+        do {
+            try markAllEnvTargetsSkippedExhausted(poolID: poolID)
+        } catch {
+            if let pool = pools.first(where: { $0.id == poolID }) {
                 await dependencies.auditLog.append(
                     AuditEvent(
-                        timestamp: now,
+                        timestamp: dependencies.clock.now(),
                         caller: .humanApp,
                         poolID: poolID,
-                        poolSlug: workingPool.slug,
-                        keyID: keyID,
-                        epoch: workingPool.epoch,
-                        action: .envSynced,
-                        outcome: .succeeded,
-                        detail: variableName.rawValue
-                    )
-                )
-            case .failed(_, let reason):
-                await dependencies.auditLog.append(
-                    AuditEvent(
-                        timestamp: now,
-                        caller: .humanApp,
-                        poolID: poolID,
-                        poolSlug: workingPool.slug,
-                        keyID: keyID,
-                        epoch: workingPool.epoch,
+                        poolSlug: pool.slug,
+                        epoch: pool.epoch,
                         action: .envSyncFailed,
                         outcome: .failed,
-                        detail: "\(variableName.rawValue):\(envFailureDetail(reason))"
+                        detail: "state_persist_failed:\(error.localizedDescription)"
                     )
                 )
-            case .unchanged, .pending, .skippedAllExhausted:
-                break
             }
         }
     }
@@ -1461,10 +1717,14 @@ public actor Vault {
         case .hidden, .requireApprovalEachTime:
             return true
         case .requireApprovalPerSession(let newDuration):
-            if case .requireApprovalPerSession(let oldDuration) = oldPolicy {
+            switch oldPolicy {
+            case .autoApprove:
+                return true
+            case .requireApprovalPerSession(let oldDuration):
                 return newDuration < oldDuration
+            case .hidden, .requireApprovalEachTime:
+                return false
             }
-            return false
         case .autoApprove:
             return false
         }
