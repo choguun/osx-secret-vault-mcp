@@ -19,7 +19,16 @@ public struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             Divider()
+
+            if let activePrompt = model.approvalCoordinator.activePrompt {
+                pendingApprovalCard(activePrompt)
+            }
+
             poolsList
+
+            if !model.activeSessions.isEmpty {
+                activeSessionsSummaryBar
+            }
 
             if let error = model.bannerError {
                 Text(error)
@@ -172,6 +181,68 @@ public struct MenuBarPopoverView: View {
         case .empty:
             return "\(pool.slug.rawValue) · no keys"
         }
+    }
+
+    private func pendingApprovalCard(_ prompt: PendingApprovalItem) -> some View {
+        let pendingCount = model.approvalCoordinator.totalPendingCount
+        return HStack(spacing: 10) {
+            Image(systemName: "lock.shield.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("Approval Needed")
+                        .font(.subheadline.weight(.semibold))
+                    if pendingCount > 1 {
+                        StatusPill(text: "1 of \(pendingCount)", tint: .orange)
+                    }
+                }
+                Text("\(prompt.request.peer.displayName) (PID \(String(prompt.request.peer.pid))) · \(prompt.request.poolSlug.rawValue)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("Review") {
+                onOpenMainWindow()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
+        )
+    }
+
+    private var activeSessionsSummaryBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.shield.fill")
+                .foregroundStyle(.indigo)
+            Text("\(model.activeSessions.count) active approval \(model.activeSessions.count == 1 ? "session" : "sessions")")
+                .font(.caption.weight(.medium))
+            Spacer()
+            Button("Revoke Sessions") {
+                Task {
+                    await model.revokeApprovalSessions(poolID: nil)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(model.isBusy)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.indigo.opacity(0.22), lineWidth: 1)
+        )
     }
 
     private var footer: some View {

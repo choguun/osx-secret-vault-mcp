@@ -9,6 +9,8 @@ import VaultDomain
 import VaultMCP
 
 internal struct LaunchOptions: Equatable, Sendable {
+    static let defaultApprovalTimeoutSeconds: TimeInterval = 60
+
     var appSupportDirectory: URL?
     var keychainService: String?
     var socketPath: String?
@@ -16,6 +18,19 @@ internal struct LaunchOptions: Equatable, Sendable {
     var testDriverSocketPath: String?
     var revealTTLSeconds: TimeInterval = VaultAppModel.defaultRevealTTLSeconds
     var clipboardTTLSeconds: TimeInterval = ClipboardGuard.defaultClearAfterSeconds
+    var simulateTouchID: Bool = false
+    var approvalTimeoutSeconds: TimeInterval = LaunchOptions.defaultApprovalTimeoutSeconds
+
+    var effectiveBiometricEnabled: Bool {
+        !(testDriverSocketPath != nil && simulateTouchID)
+    }
+
+    var effectiveApprovalTimeoutSeconds: TimeInterval {
+        guard testDriverSocketPath != nil else {
+            return Self.defaultApprovalTimeoutSeconds
+        }
+        return approvalTimeoutSeconds
+    }
 
     static func parse(
         arguments: [String] = Array(CommandLine.arguments.dropFirst()),
@@ -93,6 +108,19 @@ internal struct LaunchOptions: Equatable, Sendable {
                 } else {
                     index += 1
                 }
+            case "--simulate-touch-id":
+                options.simulateTouchID = true
+                index += 1
+            case "--approval-timeout-seconds":
+                if index + 1 < arguments.count,
+                   let parsed = Double(arguments[index + 1]),
+                   parsed.isFinite,
+                   parsed > 0 {
+                    options.approvalTimeoutSeconds = parsed
+                    index += 2
+                } else {
+                    index += 1
+                }
             default:
                 index += 1
             }
@@ -109,6 +137,9 @@ internal final class AppRuntime: TestDriverHostDelegate {
     private(set) var startupError: String?
 
     private var instanceGuard: SingleInstanceGuard?
+    private var vault: Vault?
+    private var approvalCoordinator: ApprovalCoordinator?
+    private var screenLockObserver: ScreenLockObserver?
     private var mcpHost: MCPServerHost?
     private var testDriverServer: TestDriverServer?
     private var bootTask: Task<Void, Never>?
@@ -155,8 +186,15 @@ internal final class AppRuntime: TestDriverHostDelegate {
         testDriverServer?.stop()
         testDriverServer = nil
 
+        screenLockObserver?.stop()
+        screenLockObserver = nil
+
+        approvalCoordinator?.cancelAll()
+        approvalCoordinator = nil
+
         appModel?.clipboardGuard.clearNowIfOwned()
         appModel?.stopObserving()
+        vault = nil
 
         let host = mcpHost
         mcpHost = nil
@@ -241,6 +279,34 @@ internal final class AppRuntime: TestDriverHostDelegate {
         }
     }
 
+    func driverTriggerScreenLock() async {
+        screenLockObserver?.triggerLock()
+        let deadline = ContinuousClock().now + .milliseconds(500)
+        while ContinuousClock().now < deadline {
+            let sessionsEmpty: Bool
+            if let vault {
+                sessionsEmpty = await vault.activeApprovalSessions().isEmpty
+            } else {
+                sessionsEmpty = true
+            }
+            let promptDismissed = approvalCoordinator?.activePrompt == nil
+            if sessionsEmpty && promptDismissed {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await appModel?.refreshActiveSessions()
+        await appModel?.refreshAuditEvents()
+    }
+
+    private func presentWindowForApproval() {
+        if options.testDriverSocketPath != nil {
+            _ = driverEnsureMainWindow()
+        } else {
+            openMainWindow()
+        }
+    }
+
     nonisolated static func performOnMainRunLoop(_ block: @escaping @Sendable @MainActor () -> Void) {
         let mainRunLoop = CFRunLoopGetMain()
         CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
@@ -273,6 +339,8 @@ internal final class AppRuntime: TestDriverHostDelegate {
         var createdHost: MCPServerHost?
         var createdModel: VaultAppModel?
         var createdDriver: TestDriverServer?
+        var createdCoordinator: ApprovalCoordinator?
+        var createdScreenLockObserver: ScreenLockObserver?
 
         do {
             let paths = try VaultPaths.resolve(
@@ -294,12 +362,48 @@ internal final class AppRuntime: TestDriverHostDelegate {
                 socketPath = paths.socketPath
             }
 
+            let coordinator = ApprovalCoordinator(
+                promptTimeoutSeconds: options.effectiveApprovalTimeoutSeconds,
+                isTouchIDSimulated: !options.effectiveBiometricEnabled
+            )
+            coordinator.onPromptPresented = { [weak self] _ in
+                self?.presentWindowForApproval()
+            }
+            createdCoordinator = coordinator
+            self.approvalCoordinator = coordinator
+
             let serviceName = options.keychainService ?? Vault.defaultKeychainServiceName
             let vault = try await Vault.live(
                 appSupportDirectory: options.appSupportDirectory,
-                keychainService: serviceName
+                keychainService: serviceName,
+                approvalConfirmHandler: coordinator.makeConfirmHandler(),
+                biometricEnabled: options.effectiveBiometricEnabled,
+                promptTimeout: .seconds(options.effectiveApprovalTimeoutSeconds),
+                onApprovalEvent: { [weak self, weak coordinator] event in
+                    Task { @MainActor in
+                        coordinator?.handlePromptEvent(event)
+                        if case .sessionsChanged(let sessions) = event {
+                            self?.appModel?.applyActiveSessions(sessions)
+                        }
+                    }
+                }
             )
-            guard !Task.isCancelled && !shutdownStarted else { return }
+            guard !Task.isCancelled && !shutdownStarted else {
+                coordinator.cancelAll()
+                return
+            }
+            self.vault = vault
+
+            let lockObserver = vault.makeScreenLockObserver(observeDistributedScreenLock: true)
+            lockObserver.observe(
+                center: NSWorkspace.shared.notificationCenter,
+                notificationNames: [
+                    NSWorkspace.screensDidSleepNotification,
+                    NSWorkspace.willSleepNotification,
+                ]
+            )
+            createdScreenLockObserver = lockObserver
+            self.screenLockObserver = lockObserver
 
             let host = MCPServerHost(
                 vault: vault,
@@ -310,6 +414,8 @@ internal final class AppRuntime: TestDriverHostDelegate {
             self.mcpHost = host
             try await host.start()
             guard !Task.isCancelled && !shutdownStarted else {
+                lockObserver.stop()
+                coordinator.cancelAll()
                 if self.mcpHost === host {
                     self.mcpHost = nil
                 }
@@ -323,11 +429,14 @@ internal final class AppRuntime: TestDriverHostDelegate {
                 mcpHost: host,
                 bridgePath: bridgePath,
                 clipboardGuard: clipboardGuard,
+                approvalCoordinator: coordinator,
                 revealTTLSeconds: options.revealTTLSeconds
             )
             createdModel = model
             await model.refreshFromVault()
             guard !Task.isCancelled && !shutdownStarted else {
+                lockObserver.stop()
+                coordinator.cancelAll()
                 model.stopObserving()
                 if self.mcpHost === host {
                     self.mcpHost = nil
@@ -348,6 +457,8 @@ internal final class AppRuntime: TestDriverHostDelegate {
                 try server.start()
                 guard !Task.isCancelled && !shutdownStarted else {
                     server.stop()
+                    lockObserver.stop()
+                    coordinator.cancelAll()
                     model.stopObserving()
                     if self.mcpHost === host {
                         self.mcpHost = nil
@@ -367,6 +478,14 @@ internal final class AppRuntime: TestDriverHostDelegate {
             createdDriver?.stop()
             if self.testDriverServer === createdDriver {
                 self.testDriverServer = nil
+            }
+            createdScreenLockObserver?.stop()
+            if self.screenLockObserver === createdScreenLockObserver {
+                self.screenLockObserver = nil
+            }
+            createdCoordinator?.cancelAll()
+            if self.approvalCoordinator === createdCoordinator {
+                self.approvalCoordinator = nil
             }
             createdModel?.stopObserving()
             if let host = createdHost {

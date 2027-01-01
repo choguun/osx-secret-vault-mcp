@@ -12,15 +12,38 @@ public struct MainVaultWindowView: View {
     }
 
     public var body: some View {
-        NavigationSplitView {
-            sidebar
-                .navigationSplitViewColumnWidth(min: 235, ideal: 260, max: 310)
-        } detail: {
-            detailContainer
+        ZStack {
+            NavigationSplitView {
+                sidebar
+                    .navigationSplitViewColumnWidth(min: 235, ideal: 260, max: 310)
+            } detail: {
+                detailContainer
+            }
+
+            if let activePrompt = model.approvalCoordinator.activePrompt {
+                Color.black.opacity(0.42)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(true)
+
+                ApprovalPromptSheet(
+                    item: activePrompt,
+                    totalPendingCount: model.approvalCoordinator.totalPendingCount
+                ) { decision in
+                    model.approvalCoordinator.resolveActive(with: decision)
+                }
+                .id(activePrompt.id)
+                .padding(24)
+            }
         }
         .frame(minWidth: 920, idealWidth: 1060, minHeight: 620, idealHeight: 700)
         .sheet(isPresented: $showingCreatePool) {
             PoolEditorSheet(model: model, editingPool: nil)
+        }
+        .sheet(item: $model.pendingKeyReplacement) { target in
+            if let pool = model.snapshot.pool(id: target.poolID),
+               let slot = pool.slots.first(where: { $0.id == target.keyID }) {
+                KeyEditorSheet(model: model, pool: pool, editingSlot: slot)
+            }
         }
     }
 
@@ -67,6 +90,14 @@ public struct MainVaultWindowView: View {
                             .frame(width: 16)
                         Text("MCP Setup")
                         Spacer()
+                        if model.activeSessions.count > 0 {
+                            Text("\(model.activeSessions.count)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.15), in: Capsule())
+                        }
                         if model.mcpStatus.activeConnectionCount > 0 {
                             Text("\(model.mcpStatus.activeConnectionCount)")
                                 .font(.caption2.monospacedDigit().weight(.semibold))
@@ -109,6 +140,16 @@ public struct MainVaultWindowView: View {
             }
 
             MCPStatusPill(status: model.mcpStatus)
+
+            if model.approvalCoordinator.totalPendingCount > 0 {
+                StatusPill(
+                    text: model.approvalCoordinator.totalPendingCount == 1
+                        ? "1 Pending Approval"
+                        : "\(model.approvalCoordinator.totalPendingCount) Pending Approvals",
+                    tint: .orange,
+                    systemImage: "lock.shield.fill"
+                )
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -147,6 +188,8 @@ public struct MainVaultWindowView: View {
 
     private var detailContainer: some View {
         VStack(spacing: 0) {
+            ReconciliationBannerView(model: model)
+
             if let error = model.bannerError {
                 bannerBar(
                     text: error,

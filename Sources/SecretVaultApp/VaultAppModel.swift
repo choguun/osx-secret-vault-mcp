@@ -11,6 +11,30 @@ public enum SidebarSection: Hashable, Sendable {
     case mcpSetup
 }
 
+public struct KeyReplacementTarget: Identifiable, Equatable, Sendable {
+    public let poolID: PoolID
+    public let keyID: KeyID
+
+    public var id: KeyID { keyID }
+
+    public init(poolID: PoolID, keyID: KeyID) {
+        self.poolID = poolID
+        self.keyID = keyID
+    }
+}
+
+public struct MissingReconciliationKey: Identifiable, Equatable, Sendable {
+    public let pool: SecretPool
+    public let slot: KeySlot
+
+    public var id: KeyID { slot.id }
+
+    public init(pool: SecretPool, slot: KeySlot) {
+        self.pool = pool
+        self.slot = slot
+    }
+}
+
 public struct RevealedSecretState: Sendable {
     public let poolID: PoolID
     public let keyID: KeyID
@@ -88,6 +112,8 @@ public final class VaultAppModel {
     public private(set) var snapshot: VaultSnapshot
     public private(set) var mcpStatus: MCPServerStatus
     public private(set) var auditEvents: [AuditEvent] = []
+    public private(set) var activeSessions: [ActiveApprovalSession] = []
+    public private(set) var reconciliationReport: ReconciliationReport = ReconciliationReport()
     public private(set) var bannerError: String?
     public private(set) var statusMessage: String?
     public private(set) var revealedSecret: RevealedSecretState?
@@ -102,7 +128,9 @@ public final class VaultAppModel {
     public var auditPoolFilter: PoolID?
     public var auditActionFilter: AuditAction?
     public var selectedSnippetClient: MCPClientKind = .claudeCode
+    public var pendingKeyReplacement: KeyReplacementTarget?
 
+    public let approvalCoordinator: ApprovalCoordinator
     public let bridgePath: AbsoluteFilePath
     public let clipboardGuard: ClipboardGuard
     public let revealTTLSeconds: TimeInterval
@@ -117,12 +145,14 @@ public final class VaultAppModel {
     private var busyCount = 0
     private var revealGeneration: UInt64 = 0
     private var cooldownTickerGeneration: UInt64 = 0
+    private var sessionExpiryGeneration: UInt64 = 0
     private var isAppActiveForReveal = true
     private weak var observedMainWindow: NSWindow?
 
     private var vaultUpdatesTask: Task<Void, Never>?
     private var mcpStatusTask: Task<Void, Never>?
     private var cooldownTickerTask: Task<Void, Never>?
+    private var sessionExpiryTask: Task<Void, Never>?
     private var revealExpiryTask: Task<Void, Never>?
     private var statusMessageTask: Task<Void, Never>?
     private var auditRefreshTask: Task<Void, Never>?
@@ -132,6 +162,7 @@ public final class VaultAppModel {
         mcpHost: MCPServerHost? = nil,
         bridgePath: AbsoluteFilePath,
         clipboardGuard: ClipboardGuard = ClipboardGuard(),
+        approvalCoordinator: ApprovalCoordinator = ApprovalCoordinator(),
         revealTTLSeconds: TimeInterval = VaultAppModel.defaultRevealTTLSeconds,
         cooldownTickInterval: Duration = .seconds(1),
         notificationCenter: NotificationCenter = .default,
@@ -142,6 +173,7 @@ public final class VaultAppModel {
         self.mcpHost = mcpHost
         self.bridgePath = bridgePath
         self.clipboardGuard = clipboardGuard
+        self.approvalCoordinator = approvalCoordinator
         self.revealTTLSeconds = max(0.05, revealTTLSeconds)
         self.cooldownTickInterval = cooldownTickInterval
         self.notificationCenter = notificationCenter
@@ -191,6 +223,9 @@ public final class VaultAppModel {
         cooldownTickerTask?.cancel()
         cooldownTickerTask = nil
         isCooldownTickerRunning = false
+        sessionExpiryGeneration &+= 1
+        sessionExpiryTask?.cancel()
+        sessionExpiryTask = nil
         hideRevealedSecret()
         statusMessageTask?.cancel()
         statusMessageTask = nil
@@ -252,6 +287,18 @@ public final class VaultAppModel {
     public var selectedPool: SecretPool? {
         guard case .pool(let id) = selectedSection else { return nil }
         return snapshot.pool(id: id)
+    }
+
+    public var missingReconciliationKeys: [MissingReconciliationKey] {
+        let missingIDs = Set(reconciliationReport.newlyMissingKeys)
+        guard !missingIDs.isEmpty else { return [] }
+        var entries: [MissingReconciliationKey] = []
+        for pool in snapshot.pools {
+            for slot in pool.slots where missingIDs.contains(slot.id) {
+                entries.append(MissingReconciliationKey(pool: pool, slot: slot))
+            }
+        }
+        return entries
     }
 
     public var filteredAuditEvents: [AuditEvent] {
@@ -387,12 +434,72 @@ public final class VaultAppModel {
         let latest = await vault.snapshot()
         guard !Task.isCancelled else { return }
         applySnapshot(latest, scheduleAudit: false)
+        let sessions = await vault.activeApprovalSessions()
+        guard !Task.isCancelled else { return }
+        applyActiveSessions(sessions, scheduleAudit: false)
+        let report = await vault.lastReconciliationReport()
+        guard !Task.isCancelled else { return }
+        reconciliationReport = report
         if let mcpHost {
             let status = await mcpHost.currentStatus()
             guard !Task.isCancelled else { return }
             mcpStatus = status
         }
         await refreshAuditEvents()
+    }
+
+    public func applyActiveSessions(
+        _ sessions: [ActiveApprovalSession],
+        scheduleAudit: Bool = true
+    ) {
+        activeSessions = sessions
+        scheduleNextSessionExpiryRefresh()
+        if scheduleAudit {
+            scheduleAuditRefresh()
+        }
+    }
+
+    public func refreshActiveSessions() async {
+        let sessions = await vault.activeApprovalSessions()
+        guard !Task.isCancelled else { return }
+        applyActiveSessions(sessions, scheduleAudit: false)
+    }
+
+    public func refreshReconciliationReport() async {
+        let report = await vault.lastReconciliationReport()
+        guard !Task.isCancelled else { return }
+        reconciliationReport = report
+    }
+
+    public func revokeApprovalSessions(poolID: PoolID? = nil) async {
+        let poolSlug = poolID.flatMap { id in snapshot.pool(id: id)?.slug.rawValue }
+        let ok = await run { vault in
+            await vault.revokeApprovalSessions(poolID: poolID)
+        }
+        guard ok else { return }
+        if let poolSlug {
+            showStatusMessage("Revoked approval sessions for '\(poolSlug)'")
+        } else {
+            showStatusMessage("Revoked all active approval sessions")
+        }
+    }
+
+    @discardableResult
+    public func deleteOrphanedKeychainItems(_ keyIDs: [KeyID]) async -> Bool {
+        guard !keyIDs.isEmpty else { return true }
+        let ok = await run { vault in
+            _ = try await vault.deleteOrphanedKeychainItems(keyIDs)
+        }
+        if ok {
+            let noun = keyIDs.count == 1 ? "item" : "items"
+            showStatusMessage("Cleaned up \(keyIDs.count) orphaned Keychain \(noun)")
+        }
+        return ok
+    }
+
+    public func requestReplaceMissingKey(poolID: PoolID, keyID: KeyID) {
+        selectedSection = .pool(poolID)
+        pendingKeyReplacement = KeyReplacementTarget(poolID: poolID, keyID: keyID)
     }
 
     public func refreshAuditEvents() async {
@@ -447,6 +554,11 @@ public final class VaultAppModel {
             auditPoolFilter = nil
         }
 
+        if let replacement = pendingKeyReplacement,
+           nextSnapshot.pool(id: replacement.poolID)?.slots.contains(where: { $0.id == replacement.keyID }) != true {
+            pendingKeyReplacement = nil
+        }
+
         reconcileRevealedSecret(against: nextSnapshot)
         reconcileCooldownTicker()
         if scheduleAudit {
@@ -490,6 +602,33 @@ public final class VaultAppModel {
         auditRefreshTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
             await self.refreshAuditEvents()
+        }
+    }
+
+    private func scheduleNextSessionExpiryRefresh() {
+        sessionExpiryGeneration &+= 1
+        sessionExpiryTask?.cancel()
+        sessionExpiryTask = nil
+
+        guard let earliestExpiry = activeSessions.map(\.expiresAt).min() else {
+            return
+        }
+
+        let myGeneration = sessionExpiryGeneration
+        let delaySeconds = max(0.05, earliestExpiry.timeIntervalSince(clock()) + 0.05)
+        sessionExpiryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(delaySeconds))
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.sessionExpiryGeneration == myGeneration
+            else {
+                return
+            }
+            await self.refreshActiveSessions()
         }
     }
 
@@ -668,11 +807,33 @@ public final class VaultAppModel {
         case .requireApprovalEachTime:
             return "Approve Each Time"
         case .requireApprovalPerSession(let duration):
-            let mins = duration.seconds / 60
-            if mins >= 60 && mins % 60 == 0 {
-                return "Session (\(mins / 60)h)"
-            }
-            return "Session (\(mins)m)"
+            return "Session (\(formatSessionDurationShort(duration)))"
+        }
+    }
+
+    public nonisolated static func formatSessionDurationShort(_ duration: SessionDuration) -> String {
+        let seconds = duration.seconds
+        if seconds % 3600 == 0 {
+            return "\(seconds / 3600)h"
+        }
+        if seconds % 60 == 0 {
+            return "\(seconds / 60)m"
+        }
+        return "\(seconds)s"
+    }
+
+    public nonisolated static func formatExhaustionReason(_ reason: ExhaustionReason) -> String {
+        switch reason {
+        case .rateLimit429:
+            return "Rate Limit (429)"
+        case .quotaExceeded:
+            return "Quota Exceeded"
+        case .billingDisabled:
+            return "Billing Disabled (permanent)"
+        case .invalidAuth401:
+            return "Invalid Auth 401 (permanent)"
+        case .manual:
+            return "Manual"
         }
     }
 }
