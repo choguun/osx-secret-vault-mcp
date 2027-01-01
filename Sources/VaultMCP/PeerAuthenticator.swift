@@ -16,8 +16,6 @@ internal struct PeerProcessInfo: Equatable, Sendable {
 }
 
 internal struct PeerAuthenticator: Sendable {
-    static let defaultBridgeBasename = "secret-vault-mcp"
-
     let expectedBridgeExecutablePath: AbsoluteFilePath?
     let expectedUID: UInt32
 
@@ -36,13 +34,29 @@ internal struct PeerAuthenticator: Sendable {
         }
 
         let peerPID = try Self.readPeerPID(socketFD: socketFD)
-        guard let peerPath = Self.resolveExecutablePath(pid: peerPID) else {
-            throw .executablePathLookupFailed(pid: peerPID)
+
+        var auditToken: audit_token_t?
+        let peerPath: String
+        switch Self.readPeerAuditToken(socketFD: socketFD) {
+        case .token(let token):
+            auditToken = token
+            guard let resolved = Self.resolveExecutablePath(auditToken: token) else {
+                throw .executablePathLookupFailed(pid: peerPID)
+            }
+            peerPath = resolved
+        case .unsupported:
+            guard let resolved = Self.resolveExecutablePath(pid: peerPID) else {
+                throw .executablePathLookupFailed(pid: peerPID)
+            }
+            peerPath = resolved
+        case .failed(let err):
+            throw .credentialLookupFailed(errno: err)
         }
 
         let direct = PeerProcessInfo(pid: peerPID, uid: peerUID, executablePath: peerPath)
+        let targetUID = expectedUID
         return resolvePeerIdentity(direct: direct) { pid in
-            Self.resolveParentProcess(of: pid)
+            Self.resolveParentProcess(of: pid, childAuditToken: auditToken, expectedUID: targetUID)
         }
     }
 
@@ -83,33 +97,41 @@ internal struct PeerAuthenticator: Sendable {
         peerCanonicalPath: String,
         expectedBridgePath: AbsoluteFilePath?
     ) -> Bool {
-        if let expectedBridgePath {
-            // Resolve symlinks on both sides because proc_pidpath returns kernel paths such as /private/tmp.
-            return peerCanonicalPath == canonicalPath(expectedBridgePath.rawValue)
+        guard let expectedBridgePath else {
+            return false
         }
-        return URL(fileURLWithPath: peerCanonicalPath).lastPathComponent == defaultBridgeBasename
+        // Resolve symlinks on both sides because proc_pidpath returns kernel paths such as /private/tmp.
+        return peerCanonicalPath == canonicalPath(expectedBridgePath.rawValue)
     }
 
     static func canonicalPath(_ rawPath: String) -> String {
-        let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
-        if let resolved = posixRealpath(standardized) {
+        if let resolved = posixRealpath(rawPath) {
             return resolved
         }
 
-        var url = URL(fileURLWithPath: standardized)
-        var trailingComponents: [String] = []
-        while url.path != "/" {
-            trailingComponents.append(url.lastPathComponent)
-            url.deleteLastPathComponent()
-            if let ancestor = posixRealpath(url.path) {
-                var result = URL(fileURLWithPath: ancestor)
-                for component in trailingComponents.reversed() {
-                    result.appendPathComponent(component)
+        if rawPath.hasPrefix("/") {
+            let rawComponents = rawPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            if rawComponents.count > 1 {
+                for prefixCount in stride(from: rawComponents.count - 1, through: 1, by: -1) {
+                    let candidate = "/" + rawComponents[0..<prefixCount].joined(separator: "/")
+                    if let resolvedAncestor = posixRealpath(candidate) {
+                        var result = URL(fileURLWithPath: resolvedAncestor)
+                        for component in rawComponents[prefixCount...] {
+                            result.appendPathComponent(component)
+                        }
+                        return result.standardizedFileURL.path
+                    }
                 }
-                return result.standardizedFileURL.path
             }
         }
-        return standardized
+
+        return URL(fileURLWithPath: rawPath).standardizedFileURL.path
+    }
+
+    private enum AuditTokenLookup {
+        case token(audit_token_t)
+        case unsupported
+        case failed(errno: Int32)
     }
 
     private static func posixRealpath(_ path: String) -> String? {
@@ -129,11 +151,13 @@ internal struct PeerAuthenticator: Sendable {
         var cred = xucred()
         var len = socklen_t(MemoryLayout<xucred>.size)
         let rc = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERCRED, &cred, &len)
-        guard rc == 0,
-              len == socklen_t(MemoryLayout<xucred>.size),
+        guard rc == 0 else {
+            throw .credentialLookupFailed(errno: errno)
+        }
+        guard len == socklen_t(MemoryLayout<xucred>.size),
               cred.cr_version == XUCRED_VERSION
         else {
-            throw .credentialLookupFailed(errno: errno)
+            throw .credentialLookupFailed(errno: EINVAL)
         }
         return cred.cr_uid
     }
@@ -142,10 +166,43 @@ internal struct PeerAuthenticator: Sendable {
         var pid: pid_t = 0
         var len = socklen_t(MemoryLayout<pid_t>.size)
         let rc = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERPID, &pid, &len)
-        guard rc == 0, len == socklen_t(MemoryLayout<pid_t>.size), pid > 0 else {
+        guard rc == 0 else {
             throw .pidLookupFailed(errno: errno)
         }
+        guard len == socklen_t(MemoryLayout<pid_t>.size), pid > 0 else {
+            throw .pidLookupFailed(errno: EINVAL)
+        }
         return pid
+    }
+
+    private static func readPeerAuditToken(socketFD: Int32) -> AuditTokenLookup {
+        var token = audit_token_t()
+        var len = socklen_t(MemoryLayout<audit_token_t>.size)
+        let rc = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &len)
+        guard rc == 0 else {
+            let err = errno
+            if err == ENOPROTOOPT || err == EOPNOTSUPP {
+                return .unsupported
+            }
+            return .failed(errno: err)
+        }
+        guard len == socklen_t(MemoryLayout<audit_token_t>.size) else {
+            return .failed(errno: EINVAL)
+        }
+        return .token(token)
+    }
+
+    private static func resolveExecutablePath(auditToken: audit_token_t) -> String? {
+        var mutableToken = auditToken
+        let maxSize = Int(MAXPATHLEN) * 4
+        var buffer = [UInt8](repeating: 0, count: maxSize)
+        let byteCount = buffer.withUnsafeMutableBytes { rawBuffer in
+            proc_pidpath_audittoken(&mutableToken, rawBuffer.baseAddress, UInt32(maxSize))
+        }
+        guard byteCount > 0 else {
+            return nil
+        }
+        return String(decoding: buffer.prefix(Int(byteCount)), as: UTF8.self)
     }
 
     private static func resolveExecutablePath(pid: Int32) -> String? {
@@ -160,10 +217,20 @@ internal struct PeerAuthenticator: Sendable {
         return String(decoding: buffer.prefix(Int(byteCount)), as: UTF8.self)
     }
 
-    private static func resolveParentProcess(of pid: Int32) -> PeerProcessInfo? {
+    private static func resolveParentProcess(
+        of pid: Int32,
+        childAuditToken: audit_token_t?,
+        expectedUID: UInt32
+    ) -> PeerProcessInfo? {
         var childInfo = proc_bsdinfo()
         let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &childInfo, infoSize) == infoSize else {
+            return nil
+        }
+        guard childInfo.pbi_uid == expectedUID else {
+            return nil
+        }
+        if let childAuditToken, resolveExecutablePath(auditToken: childAuditToken) == nil {
             return nil
         }
         let parentPID = Int32(childInfo.pbi_ppid)
@@ -172,6 +239,9 @@ internal struct PeerAuthenticator: Sendable {
         }
         var parentInfo = proc_bsdinfo()
         guard proc_pidinfo(parentPID, PROC_PIDTBSDINFO, 0, &parentInfo, infoSize) == infoSize else {
+            return nil
+        }
+        guard parentInfo.pbi_uid == expectedUID else {
             return nil
         }
         guard let parentPath = resolveExecutablePath(pid: parentPID) else {

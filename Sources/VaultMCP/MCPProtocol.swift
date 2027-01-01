@@ -3,6 +3,7 @@ import Foundation
 internal enum JSONRPCID: Equatable, Hashable, Sendable {
     case string(String)
     case int(Int64)
+    case uint(UInt64)
     case null
 
     var jsonValue: JSONValue {
@@ -11,6 +12,8 @@ internal enum JSONRPCID: Equatable, Hashable, Sendable {
             return .string(value)
         case .int(let value):
             return .int(value)
+        case .uint(let value):
+            return .uint(value)
         case .null:
             return .null
         }
@@ -37,6 +40,7 @@ internal struct MCPClientInfo: Equatable, Sendable {
 
 internal enum MCPProtocol {
     static let maxLineBytes = 1 * 1024 * 1024
+    static let maxDisplayStringLength = 128
     static let supportedProtocolVersions: [String] = ["2025-03-26", "2024-11-05"]
     static let defaultProtocolVersion = "2025-03-26"
     static let serverName = "osx-secret-vault-mcp"
@@ -86,6 +90,8 @@ internal enum MCPProtocol {
                 requestID = .string(s)
             case .int(let n):
                 requestID = .int(n)
+            case .uint(let n):
+                requestID = .uint(n)
             case .null:
                 requestID = .null
             default:
@@ -116,7 +122,7 @@ internal enum MCPProtocol {
         }
 
         let params: [String: JSONValue]
-        if let rawParams = object["params"], rawParams != .null {
+        if let rawParams = object["params"] {
             switch rawParams {
             case .object(let dict):
                 params = dict
@@ -140,6 +146,22 @@ internal enum MCPProtocol {
         return .request(JSONRPCRequest(id: requestID, method: method, params: params))
     }
 
+    static func sanitizeDisplayString(_ raw: String, maxLength: Int = maxDisplayStringLength) -> String {
+        var cleanedScalars = String.UnicodeScalarView()
+        cleanedScalars.reserveCapacity(min(raw.unicodeScalars.count, maxLength))
+        for scalar in raw.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                continue
+            }
+            cleanedScalars.append(scalar)
+        }
+        let trimmed = String(cleanedScalars).trimmingCharacters(in: .whitespaces)
+        if trimmed.count <= maxLength {
+            return trimmed
+        }
+        return String(trimmed.prefix(maxLength))
+    }
+
     static func parseInitializeParams(_ params: [String: JSONValue]) -> (protocolVersion: String, clientInfo: MCPClientInfo?) {
         let requestedVersion = params["protocolVersion"]?.stringValue
         let negotiated = negotiateProtocolVersion(requested: requestedVersion)
@@ -147,12 +169,12 @@ internal enum MCPProtocol {
         var clientInfo: MCPClientInfo?
         if let infoObject = params["clientInfo"]?.objectValue,
            let rawName = infoObject["name"]?.stringValue {
-            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                let version = infoObject["version"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sanitizedName = sanitizeDisplayString(rawName)
+            if !sanitizedName.isEmpty {
+                let sanitizedVersion = infoObject["version"]?.stringValue.map { sanitizeDisplayString($0) }
                 clientInfo = MCPClientInfo(
-                    name: trimmed,
-                    version: (version?.isEmpty == false) ? version : nil
+                    name: sanitizedName,
+                    version: (sanitizedVersion?.isEmpty == false) ? sanitizedVersion : nil
                 )
             }
         }

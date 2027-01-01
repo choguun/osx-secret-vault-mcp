@@ -4,10 +4,18 @@ internal enum JSONValue: Equatable, Hashable, Sendable {
     case null
     case bool(Bool)
     case int(Int64)
+    case uint(UInt64)
     case double(Double)
     case string(String)
     case array([JSONValue])
     case object([String: JSONValue])
+
+    static func unsigned(_ value: UInt64) -> JSONValue {
+        if let signed = Int64(exactly: value) {
+            return .int(signed)
+        }
+        return .uint(value)
+    }
 
     var objectValue: [String: JSONValue]? {
         if case .object(let value) = self { return value }
@@ -30,20 +38,36 @@ internal enum JSONValue: Equatable, Hashable, Sendable {
     }
 
     var int64Value: Int64? {
-        if case .int(let value) = self { return value }
-        return nil
+        switch self {
+        case .int(let value):
+            return value
+        case .uint(let value):
+            return Int64(exactly: value)
+        default:
+            return nil
+        }
     }
 
     var intValue: Int? {
-        if case .int(let value) = self { return Int(exactly: value) }
-        return nil
+        switch self {
+        case .int(let value):
+            return Int(exactly: value)
+        case .uint(let value):
+            return Int(exactly: value)
+        default:
+            return nil
+        }
     }
 
     var uint64Value: UInt64? {
-        if case .int(let value) = self, value >= 0 {
+        switch self {
+        case .int(let value) where value >= 0:
             return UInt64(value)
+        case .uint(let value):
+            return value
+        default:
+            return nil
         }
-        return nil
     }
 
     func encodedCompactData() throws -> Data {
@@ -67,6 +91,8 @@ extension JSONValue: Codable {
             self = .bool(value)
         } else if let value = try? container.decode(Int64.self) {
             self = .int(value)
+        } else if let value = try? container.decode(UInt64.self) {
+            self = .uint(value)
         } else if let value = try? container.decode(Double.self) {
             self = .double(value)
         } else if let value = try? container.decode(String.self) {
@@ -91,6 +117,8 @@ extension JSONValue: Codable {
         case .bool(let value):
             try container.encode(value)
         case .int(let value):
+            try container.encode(value)
+        case .uint(let value):
             try container.encode(value)
         case .double(let value):
             try container.encode(value)

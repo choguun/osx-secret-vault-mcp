@@ -43,25 +43,173 @@ public struct MCPServerStatus: Equatable, Sendable {
 public actor MCPServerHost {
     public static let defaultMaxConcurrentConnections = 32
 
-    private static let umaskLock = NSLock()
+    private struct SocketInode: Equatable, Sendable {
+        let dev: dev_t
+        let ino: ino_t
+    }
+
+    private final class ConnectionSlotTracker: @unchecked Sendable {
+        final class Permit: @unchecked Sendable {
+            private let tracker: ConnectionSlotTracker
+            private let lock = NSLock()
+            private var released = false
+
+            init(tracker: ConnectionSlotTracker) {
+                self.tracker = tracker
+            }
+
+            deinit {
+                release()
+            }
+
+            func release() {
+                lock.lock()
+                if released {
+                    lock.unlock()
+                    return
+                }
+                released = true
+                lock.unlock()
+                tracker.releaseSlot()
+            }
+        }
+
+        private let maxConnections: Int
+        private let lock = NSLock()
+        private var activeOrPendingCount = 0
+
+        init(maxConnections: Int) {
+            self.maxConnections = maxConnections
+        }
+
+        func tryAcquire() -> Permit? {
+            lock.lock()
+            guard activeOrPendingCount < maxConnections else {
+                lock.unlock()
+                return nil
+            }
+            activeOrPendingCount += 1
+            lock.unlock()
+            return Permit(tracker: self)
+        }
+
+        private func releaseSlot() {
+            lock.lock()
+            if activeOrPendingCount > 0 {
+                activeOrPendingCount -= 1
+            }
+            lock.unlock()
+        }
+    }
+
+    private final class AcceptCancelState: @unchecked Sendable {
+        let listenFD: Int32
+        var didFinishCancel = false
+        var waiters: [@Sendable () -> Void] = []
+
+        init(listenFD: Int32) {
+            self.listenFD = listenFD
+        }
+    }
+
+    private final class AcceptLoop: @unchecked Sendable {
+        private let queue: DispatchQueue
+        private let source: DispatchSourceRead
+        private let cancelState: AcceptCancelState
+
+        private var isCancelled = false
+        private var isSuspendedForBackoff = false
+        private var backoffWorkItem: DispatchWorkItem?
+
+        init(
+            listenFD: Int32,
+            onReadable: @escaping @Sendable (AcceptLoop) -> Void
+        ) {
+            let queue = DispatchQueue(label: "com.choguun.osx-secret-vault-mcp.accept")
+            let cancelState = AcceptCancelState(listenFD: listenFD)
+            let source = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: queue)
+            self.queue = queue
+            self.cancelState = cancelState
+            self.source = source
+
+            source.setEventHandler { [weak self] in
+                guard let self, !self.isCancelled else { return }
+                onReadable(self)
+            }
+            source.setCancelHandler {
+                Darwin.close(cancelState.listenFD)
+                cancelState.didFinishCancel = true
+                let waiters = cancelState.waiters
+                cancelState.waiters.removeAll()
+                for waiter in waiters {
+                    waiter()
+                }
+            }
+        }
+
+        func start() {
+            source.resume()
+        }
+
+        func backoffForResourceExhaustion() {
+            guard !isCancelled, !isSuspendedForBackoff else { return }
+            isSuspendedForBackoff = true
+            source.suspend()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.isCancelled, self.isSuspendedForBackoff else { return }
+                self.backoffWorkItem = nil
+                self.isSuspendedForBackoff = false
+                self.source.resume()
+            }
+            backoffWorkItem = item
+            queue.asyncAfter(deadline: .now() + .milliseconds(50), execute: item)
+        }
+
+        func cancel(completion: (@Sendable () -> Void)? = nil) {
+            queue.async {
+                self.cancelOnQueue(completion: completion)
+            }
+        }
+
+        private func cancelOnQueue(completion: (@Sendable () -> Void)?) {
+            if cancelState.didFinishCancel {
+                completion?()
+                return
+            }
+            if let completion {
+                cancelState.waiters.append(completion)
+            }
+            guard !isCancelled else { return }
+            isCancelled = true
+            backoffWorkItem?.cancel()
+            backoffWorkItem = nil
+            if isSuspendedForBackoff {
+                isSuspendedForBackoff = false
+                source.resume()
+            }
+            source.cancel()
+        }
+    }
 
     private struct SessionEntry {
         var peer: AgentPeer
         let channel: SocketChannel
+        let slotPermit: ConnectionSlotTracker.Permit
         var task: Task<Void, Never>?
     }
 
     public nonisolated let socketPath: AbsoluteFilePath
 
     private let vault: Vault
-    private let peerAuthenticator: PeerAuthenticator
+    private nonisolated let peerAuthenticator: PeerAuthenticator
+    private nonisolated let slotTracker: ConnectionSlotTracker
     private let maxConcurrentConnections: Int
 
     private var state: MCPServerState = .stopped
-    private var acceptQueue: DispatchQueue?
-    private var acceptSource: DispatchSourceRead?
-    private var acceptCancelContinuation: CheckedContinuation<Void, Never>?
-    private var ownsSocketFile = false
+    private var generation: UInt64 = 0
+    private var acceptLoop: AcceptLoop?
+    private var ownedSocketInode: SocketInode?
+    private var stoppingTask: Task<Void, Never>?
     private var sessions: [UUID: SessionEntry] = [:]
     private var statusSubscribers: [UUID: AsyncStream<MCPServerStatus>.Continuation] = [:]
 
@@ -71,22 +219,25 @@ public actor MCPServerHost {
         expectedBridgeExecutablePath: AbsoluteFilePath? = nil,
         maxConcurrentConnections: Int = MCPServerHost.defaultMaxConcurrentConnections
     ) {
+        let clampedMax = max(1, maxConcurrentConnections)
         self.vault = vault
         self.socketPath = socketPath
         self.peerAuthenticator = PeerAuthenticator(
             expectedBridgeExecutablePath: expectedBridgeExecutablePath
         )
-        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        self.slotTracker = ConnectionSlotTracker(maxConnections: clampedMax)
+        self.maxConcurrentConnections = clampedMax
     }
 
     deinit {
-        acceptSource?.cancel()
+        acceptLoop?.cancel()
         for entry in sessions.values {
             entry.channel.close()
             entry.task?.cancel()
+            entry.slotPermit.release()
         }
-        if ownsSocketFile {
-            Self.unlinkOwnedSocketIfPresent(at: socketPath)
+        if let inode = ownedSocketInode {
+            Self.unlinkOwnedSocketIfPresent(at: socketPath, expectedInode: inode)
         }
         for continuation in statusSubscribers.values {
             continuation.finish()
@@ -113,6 +264,10 @@ public actor MCPServerHost {
     }
 
     public func start() async throws(MCPHostError) {
+        while let existingStop = stoppingTask {
+            await existingStop.value
+        }
+
         if case .running = state {
             throw .alreadyRunning
         }
@@ -132,51 +287,70 @@ public actor MCPServerHost {
         }
 
         let listenFD: Int32
+        let socketInode: SocketInode
         do {
             try Self.ensureSecureParentDirectory(for: socketPath)
             try Self.probeAndCleanStaleSocket(at: socketPath)
-            listenFD = try Self.bindAndListenUnixSocket(at: socketPath)
+            let bound = try Self.bindAndListenUnixSocket(at: socketPath)
+            listenFD = bound.fd
+            socketInode = bound.inode
         } catch {
             state = .failed(String(describing: error))
             broadcastStatus()
             throw error
         }
 
-        let queue = DispatchQueue(label: "com.choguun.osx-secret-vault-mcp.accept")
-        let source = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: queue)
-        source.setEventHandler { [weak self] in
+        generation &+= 1
+        let activeGeneration = generation
+        let loop = AcceptLoop(listenFD: listenFD) { [weak self] acceptLoop in
             guard let self else { return }
-            Self.drainAcceptQueue(listenFD: listenFD, host: self)
-        }
-        source.setCancelHandler { [weak self] in
-            Darwin.close(listenFD)
-            guard let self else { return }
-            Task {
-                await self.notifyAcceptSourceCancelled()
-            }
+            Self.drainAcceptQueue(
+                listenFD: listenFD,
+                acceptLoop: acceptLoop,
+                host: self,
+                generation: activeGeneration
+            )
         }
 
-        self.acceptQueue = queue
-        self.acceptSource = source
-        self.ownsSocketFile = true
+        self.acceptLoop = loop
+        self.ownedSocketInode = socketInode
         self.state = .running(socketPath: socketPath)
-        source.resume()
+        loop.start()
         broadcastStatus()
     }
 
     public func stop() async {
-        if case .stopped = state, acceptSource == nil, sessions.isEmpty {
+        if let existingStop = stoppingTask {
+            await existingStop.value
+            return
+        }
+        if case .stopped = state, acceptLoop == nil, sessions.isEmpty, ownedSocketInode == nil {
             return
         }
 
-        let sourceToCancel = acceptSource
-        acceptSource = nil
-        acceptQueue = nil
+        let task = Task { [self] in
+            await self.performStop()
+        }
+        stoppingTask = task
+        await task.value
+    }
 
-        if let sourceToCancel {
+    private func performStop() async {
+        defer {
+            stoppingTask = nil
+        }
+
+        generation &+= 1
+        let loopToCancel = acceptLoop
+        acceptLoop = nil
+        let inodeToUnlink = ownedSocketInode
+        ownedSocketInode = nil
+
+        if let loopToCancel {
             await withCheckedContinuation { continuation in
-                acceptCancelContinuation = continuation
-                sourceToCancel.cancel()
+                loopToCancel.cancel {
+                    continuation.resume()
+                }
             }
         }
 
@@ -188,25 +362,23 @@ public actor MCPServerHost {
         }
         for entry in activeEntries {
             await entry.task?.value
+            entry.slotPermit.release()
         }
 
-        if ownsSocketFile {
-            ownsSocketFile = false
-            Self.unlinkOwnedSocketIfPresent(at: socketPath)
+        if let inodeToUnlink {
+            Self.unlinkOwnedSocketIfPresent(at: socketPath, expectedInode: inodeToUnlink)
         }
 
         state = .stopped
         broadcastStatus()
     }
 
-    private func notifyAcceptSourceCancelled() {
-        if let continuation = acceptCancelContinuation {
-            acceptCancelContinuation = nil
-            continuation.resume()
-        }
-    }
-
-    private nonisolated static func drainAcceptQueue(listenFD: Int32, host: MCPServerHost) {
+    private nonisolated static func drainAcceptQueue(
+        listenFD: Int32,
+        acceptLoop: AcceptLoop,
+        host: MCPServerHost,
+        generation: UInt64
+    ) {
         while true {
             let clientFD = Darwin.accept(listenFD, nil, nil)
             if clientFD < 0 {
@@ -215,6 +387,10 @@ public actor MCPServerHost {
                     continue
                 }
                 if err == EAGAIN || err == EWOULDBLOCK {
+                    return
+                }
+                if err == EMFILE || err == ENFILE {
+                    acceptLoop.backoffForResourceExhaustion()
                     return
                 }
                 return
@@ -230,33 +406,51 @@ public actor MCPServerHost {
                 socklen_t(MemoryLayout<Int32>.size)
             )
 
+            guard let slotPermit = host.slotTracker.tryAcquire() else {
+                Darwin.close(clientFD)
+                continue
+            }
+
+            let peer: AgentPeer
+            do {
+                peer = try host.peerAuthenticator.authenticate(socketFD: clientFD)
+            } catch {
+                Darwin.close(clientFD)
+                slotPermit.release()
+                continue
+            }
+
             Task {
-                await host.handleAcceptedClient(fd: clientFD)
+                await host.attachAuthenticatedClient(
+                    fd: clientFD,
+                    peer: peer,
+                    slotPermit: slotPermit,
+                    generation: generation
+                )
             }
         }
     }
 
-    private func handleAcceptedClient(fd: Int32) {
-        guard case .running = state else {
+    private func attachAuthenticatedClient(
+        fd: Int32,
+        peer: AgentPeer,
+        slotPermit: ConnectionSlotTracker.Permit,
+        generation: UInt64
+    ) {
+        guard case .running = state, stoppingTask == nil, generation == self.generation else {
             Darwin.close(fd)
-            return
-        }
-        guard sessions.count < maxConcurrentConnections else {
-            Darwin.close(fd)
-            return
-        }
-
-        let peer: AgentPeer
-        do {
-            peer = try peerAuthenticator.authenticate(socketFD: fd)
-        } catch {
-            Darwin.close(fd)
+            slotPermit.release()
             return
         }
 
         let sessionID = UUID()
         let channel = SocketChannel(fd: fd)
-        sessions[sessionID] = SessionEntry(peer: peer, channel: channel, task: nil)
+        sessions[sessionID] = SessionEntry(
+            peer: peer,
+            channel: channel,
+            slotPermit: slotPermit,
+            task: nil
+        )
 
         let vault = self.vault
         let task = Task { [weak self] in
@@ -284,6 +478,7 @@ public actor MCPServerHost {
     private func finishSession(sessionID: UUID) {
         guard let removed = sessions.removeValue(forKey: sessionID) else { return }
         removed.channel.close()
+        removed.slotPermit.release()
         broadcastStatus()
     }
 
@@ -320,6 +515,9 @@ public actor MCPServerHost {
     ) throws(MCPHostError) {
         let parentURL = socketPath.fileURL.deletingLastPathComponent().standardizedFileURL
         let path = parentURL.path
+        guard path != "/" else {
+            throw .insecureSocketDirectory("Refusing root directory '/' as socket parent directory")
+        }
 
         var preStat = stat()
         if lstat(path, &preStat) == 0 {
@@ -454,7 +652,7 @@ public actor MCPServerHost {
 
     private static func bindAndListenUnixSocket(
         at socketPath: AbsoluteFilePath
-    ) throws(MCPHostError) -> Int32 {
+    ) throws(MCPHostError) -> (fd: Int32, inode: SocketInode) {
         let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard listenFD >= 0 else {
             let err = errno
@@ -470,38 +668,66 @@ public actor MCPServerHost {
         var addr = try makeSockAddr(for: socketPath)
         let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
 
-        // Guard process-wide umask so bind() creates the socket node with 0600 atomically.
-        umaskLock.lock()
-        let previousMask = umask(0o077)
         let bindRC = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.bind(listenFD, sockPtr, addrLen)
             }
         }
-        let bindErr = errno
-        _ = umask(previousMask)
-        umaskLock.unlock()
-
         guard bindRC == 0 else {
+            let bindErr = errno
             Darwin.close(listenFD)
             throw .bindFailed(errno: bindErr, message: String(cString: strerror(bindErr)))
         }
 
+        var boundStat = stat()
+        let boundStatRC = lstat(socketPath.rawValue, &boundStat)
+        guard boundStatRC == 0 else {
+            let err = errno
+            Darwin.close(listenFD)
+            throw .bindFailed(errno: err, message: "lstat failed on bound socket: \(String(cString: strerror(err)))")
+        }
+        guard (boundStat.st_mode & S_IFMT) == S_IFSOCK,
+              boundStat.st_uid == getuid()
+        else {
+            Darwin.close(listenFD)
+            throw .bindFailed(errno: EINVAL, message: "Failed to verify bound socket node")
+        }
+        let inode = SocketInode(dev: boundStat.st_dev, ino: boundStat.st_ino)
+
         guard chmod(socketPath.rawValue, 0o600) == 0 else {
             let err = errno
             Darwin.close(listenFD)
-            _ = unlink(socketPath.rawValue)
+            unlinkOwnedSocketIfPresent(at: socketPath, expectedInode: inode)
             throw .bindFailed(errno: err, message: "chmod(0600) failed: \(String(cString: strerror(err)))")
+        }
+
+        var verifiedStat = stat()
+        let verifiedStatRC = lstat(socketPath.rawValue, &verifiedStat)
+        guard verifiedStatRC == 0 else {
+            let err = errno
+            Darwin.close(listenFD)
+            unlinkOwnedSocketIfPresent(at: socketPath, expectedInode: inode)
+            throw .bindFailed(errno: err, message: "lstat failed after chmod: \(String(cString: strerror(err)))")
+        }
+        guard (verifiedStat.st_mode & S_IFMT) == S_IFSOCK,
+              (verifiedStat.st_mode & 0o777) == 0o600,
+              verifiedStat.st_uid == getuid(),
+              verifiedStat.st_dev == inode.dev,
+              verifiedStat.st_ino == inode.ino
+        else {
+            Darwin.close(listenFD)
+            unlinkOwnedSocketIfPresent(at: socketPath, expectedInode: inode)
+            throw .bindFailed(errno: EPERM, message: "Socket permissions verification failed")
         }
 
         guard Darwin.listen(listenFD, 64) == 0 else {
             let err = errno
             Darwin.close(listenFD)
-            _ = unlink(socketPath.rawValue)
+            unlinkOwnedSocketIfPresent(at: socketPath, expectedInode: inode)
             throw .listenFailed(errno: err, message: String(cString: strerror(err)))
         }
 
-        return listenFD
+        return (listenFD, inode)
     }
 
     private static func makeSockAddr(for socketPath: AbsoluteFilePath) throws(MCPHostError) -> sockaddr_un {
@@ -524,10 +750,18 @@ public actor MCPServerHost {
         return addr
     }
 
-    private static func unlinkOwnedSocketIfPresent(at socketPath: AbsoluteFilePath) {
+    private static func unlinkOwnedSocketIfPresent(
+        at socketPath: AbsoluteFilePath,
+        expectedInode: SocketInode
+    ) {
         var st = stat()
-        if lstat(socketPath.rawValue, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK {
-            _ = unlink(socketPath.rawValue)
+        guard lstat(socketPath.rawValue, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFSOCK,
+              st.st_dev == expectedInode.dev,
+              st.st_ino == expectedInode.ino
+        else {
+            return
         }
+        _ = unlink(socketPath.rawValue)
     }
 }

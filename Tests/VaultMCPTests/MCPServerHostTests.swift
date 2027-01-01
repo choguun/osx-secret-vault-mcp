@@ -134,6 +134,83 @@ final class MCPServerHostTests: XCTestCase {
                 XCTFail("Unexpected error: \(error)")
             }
         }
+
+        let rootSocket = try AbsoluteFilePath("/v.sock")
+        let rootHost = MCPServerHost(vault: vault, socketPath: rootSocket)
+        do {
+            try await rootHost.start()
+            XCTFail("Expected insecureSocketDirectory for root '/' parent")
+        } catch {
+            if case .insecureSocketDirectory = error {
+            } else {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testConcurrentStopAndImmediateStartPreservesRestartedSocket() async throws {
+        let (dir, socketPath, service) = try makeIsolatedWorkspace()
+        let vault = try await Vault.live(
+            appSupportDirectory: dir,
+            keychainService: service,
+            biometricEnabled: false
+        )
+
+        let host = MCPServerHost(vault: vault, socketPath: socketPath)
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let initialClient = try UnixMCPTestClient(socketPath: socketPath.rawValue)
+        let firstPong = try initialClient.roundTrip(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+        XCTAssertEqual(firstPong["result"], .object([:]))
+
+        async let stopA: Void = host.stop()
+        async let stopB: Void = host.stop()
+        try await Task.sleep(for: .milliseconds(5))
+        async let restart: Void = host.start()
+
+        _ = await (stopA, stopB)
+        try await restart
+        initialClient.close()
+
+        let statusAfterRestart = await host.currentStatus()
+        XCTAssertEqual(statusAfterRestart.state, .running(socketPath: socketPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: socketPath.rawValue))
+
+        let postRestartClient = try UnixMCPTestClient(socketPath: socketPath.rawValue)
+        defer { postRestartClient.close() }
+        let secondPong = try postRestartClient.roundTrip(#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+        XCTAssertEqual(secondPong["result"], .object([:]))
+
+        var host1Stat = stat()
+        XCTAssertEqual(lstat(socketPath.rawValue, &host1Stat), 0)
+
+        let host2 = MCPServerHost(vault: vault, socketPath: socketPath)
+        let stopTask = Task { await host.stop() }
+        var startedHost2 = false
+        for _ in 0..<40 {
+            do {
+                try await host2.start()
+                startedHost2 = true
+                break
+            } catch {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        await stopTask.value
+        XCTAssertTrue(startedHost2)
+        defer { Task { await host2.stop() } }
+
+        var host2Stat = stat()
+        XCTAssertEqual(lstat(socketPath.rawValue, &host2Stat), 0)
+        XCTAssertNotEqual(host2Stat.st_ino, host1Stat.st_ino)
+
+        let host2Client = try UnixMCPTestClient(socketPath: socketPath.rawValue)
+        defer { host2Client.close() }
+        let host2Pong = try host2Client.roundTrip(#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#)
+        XCTAssertEqual(host2Pong["result"], .object([:]))
+
+        await host2.stop()
     }
 
     func testHiddenPoolAntiEnumerationAndNonexistentParity() async throws {
@@ -593,6 +670,18 @@ final class MCPServerHostTests: XCTestCase {
             }
         }
 
+        let nilExpectedAuth = PeerAuthenticator(expectedBridgeExecutablePath: nil, expectedUID: 501)
+        let fakeBridgeDirect = PeerProcessInfo(
+            pid: 2050,
+            uid: 501,
+            executablePath: "/tmp/attacker/secret-vault-mcp"
+        )
+        let parentAgent = PeerProcessInfo(pid: 1500, uid: 501, executablePath: "/usr/local/bin/claude")
+        let failClosedNoHop = nilExpectedAuth.resolvePeerIdentity(direct: fakeBridgeDirect) { _ in parentAgent }
+        XCTAssertFalse(failClosedNoHop.viaSelfRelay)
+        XCTAssertEqual(failClosedNoHop.pid, 2050)
+        XCTAssertEqual(failClosedNoHop.displayName, "secret-vault-mcp")
+
         let bridgeExpected = try AbsoluteFilePath("/tmp/SecretVault.app/Contents/MacOS/secret-vault-mcp")
         let bridgeAuth = PeerAuthenticator(expectedBridgeExecutablePath: bridgeExpected, expectedUID: 501)
         let bridgeDirect = PeerProcessInfo(
@@ -600,12 +689,15 @@ final class MCPServerHostTests: XCTestCase {
             uid: 501,
             executablePath: "/private/tmp/SecretVault.app/Contents/MacOS/secret-vault-mcp"
         )
-        let parentAgent = PeerProcessInfo(pid: 1500, uid: 501, executablePath: "/usr/local/bin/claude")
 
         let hopped = bridgeAuth.resolvePeerIdentity(direct: bridgeDirect) { _ in parentAgent }
         XCTAssertTrue(hopped.viaSelfRelay)
         XCTAssertEqual(hopped.pid, 1500)
         XCTAssertEqual(hopped.displayName, "claude")
+
+        let imposterSameBasename = bridgeAuth.resolvePeerIdentity(direct: fakeBridgeDirect) { _ in parentAgent }
+        XCTAssertFalse(imposterSameBasename.viaSelfRelay)
+        XCTAssertEqual(imposterSameBasename.pid, 2050)
 
         let nonBridgeDirect = PeerProcessInfo(pid: 2001, uid: 501, executablePath: "/usr/bin/python3")
         let notHopped = bridgeAuth.resolvePeerIdentity(direct: nonBridgeDirect) { _ in parentAgent }
@@ -617,6 +709,32 @@ final class MCPServerHostTests: XCTestCase {
         let noCrossUIDHop = bridgeAuth.resolvePeerIdentity(direct: bridgeDirect) { _ in differentUIDParent }
         XCTAssertFalse(noCrossUIDHop.viaSelfRelay)
         XCTAssertEqual(noCrossUIDHop.pid, 2000)
+    }
+
+    func testCanonicalPathResolvesSymlinkBeforeDotDot() throws {
+        let (dir, _, _) = try makeIsolatedWorkspace()
+        let nestedTarget = dir.appendingPathComponent("real/nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedTarget, withIntermediateDirectories: true)
+
+        let existingSibling = dir.appendingPathComponent("real/secret-vault-mcp")
+        try Data("#!/bin/sh\n".utf8).write(to: existingSibling)
+
+        let linkDir = dir.appendingPathComponent("sym-link")
+        XCTAssertEqual(symlink(nestedTarget.path, linkDir.path), 0)
+
+        let realDirResolved = PeerAuthenticator.canonicalPath(dir.appendingPathComponent("real").path)
+
+        let existingViaDotDot = linkDir.path + "/../secret-vault-mcp"
+        XCTAssertEqual(
+            PeerAuthenticator.canonicalPath(existingViaDotDot),
+            realDirResolved + "/secret-vault-mcp"
+        )
+
+        let missingViaDotDot = linkDir.path + "/../future-binary"
+        XCTAssertEqual(
+            PeerAuthenticator.canonicalPath(missingViaDotDot),
+            realDirResolved + "/future-binary"
+        )
     }
 
     func testClientConfigGeneratorEmitsValidJSONAndTOML() throws {
@@ -646,6 +764,24 @@ final class MCPServerHostTests: XCTestCase {
                 }
             }
         }
+
+        let controlPath = try AbsoluteFilePath(
+            "/tmp/vault\t\u{0008}\u{000C}\u{001B}\u{007F}\\\"bin/secret-vault-mcp"
+        )
+        let codexSnippet = MCPClientConfigGenerator.snippet(for: .codex, bridgePath: controlPath)
+        XCTAssertTrue(
+            codexSnippet.content.contains(
+                #"command = "/tmp/vault\t\b\f\u001B\u007F\\\"bin/secret-vault-mcp""#
+            ),
+            "Unexpected Codex TOML snippet: \(codexSnippet.content)"
+        )
+        let commandLine = try XCTUnwrap(codexSnippet.content.split(separator: "\n").first { $0.hasPrefix("command = ") })
+        XCTAssertFalse(commandLine.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F })
+
+        XCTAssertEqual(
+            MCPClientConfigGenerator.escapeQuotedString("\u{0000}\u{0001}\n\r\u{001F}\u{007F}"),
+            #"\\u0000\\u0001\\n\\r\\u001F\\u007F"#.replacingOccurrences(of: "\\\\", with: "\\")
+        )
     }
 
     private static func bindRawUnixSocket(fd: Int32, path: String) throws {

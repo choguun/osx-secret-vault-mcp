@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 
 private struct BridgeOptions {
@@ -109,14 +110,25 @@ struct BridgeMain {
                 guard index + 1 < arguments.count else {
                     return .failure("Missing value for --socket")
                 }
-                options.socketPath = arguments[index + 1]
+                let value = arguments[index + 1]
+                guard !value.isEmpty else {
+                    return .failure("Empty value for --socket")
+                }
+                options.socketPath = value
                 index += 2
 
             case "--app-bundle":
                 guard index + 1 < arguments.count else {
                     return .failure("Missing value for --app-bundle")
                 }
-                options.appBundlePath = arguments[index + 1]
+                let value = arguments[index + 1]
+                guard !value.isEmpty else {
+                    return .failure("Empty value for --app-bundle")
+                }
+                guard isValidAppBundleDirectory(path: value) else {
+                    return .failure("Invalid --app-bundle path '\(value)': expected an existing .app directory")
+                }
+                options.appBundlePath = value
                 index += 2
 
             case "--no-autolaunch":
@@ -168,6 +180,7 @@ struct BridgeMain {
     private enum SocketConnectResult {
         case connected(Int32)
         case failed(Int32)
+        case securityFailure(String)
     }
 
     private static func connectWithOptionalAutoLaunch(
@@ -177,6 +190,8 @@ struct BridgeMain {
         switch connectUnixSocket(path: socketPath) {
         case .connected(let fd):
             return .success(fd)
+        case .securityFailure(let message):
+            return .failure(message)
         case .failed(let initialErrno):
             let retryable = (initialErrno == ENOENT || initialErrno == ECONNREFUSED)
             guard retryable else {
@@ -209,6 +224,8 @@ struct BridgeMain {
                 switch connectUnixSocket(path: socketPath) {
                 case .connected(let fd):
                     return .success(fd)
+                case .securityFailure(let message):
+                    return .failure(message)
                 case .failed(let err):
                     lastErrno = err
                     if err != ENOENT && err != ECONNREFUSED {
@@ -225,7 +242,70 @@ struct BridgeMain {
         }
     }
 
+    private static func verifySecureSocketParentDirectory(for socketPath: String) -> SocketConnectResult? {
+        let parentPath = URL(fileURLWithPath: socketPath)
+            .deletingLastPathComponent()
+            .standardizedFileURL
+            .path
+
+        var parentStat = stat()
+        guard lstat(parentPath, &parentStat) == 0 else {
+            return .failed(errno)
+        }
+
+        let fileType = parentStat.st_mode & S_IFMT
+        if fileType == S_IFLNK {
+            return .securityFailure("Refusing symlink socket parent directory: \(parentPath)")
+        }
+        guard fileType == S_IFDIR else {
+            return .securityFailure("Socket parent path is not a directory: \(parentPath)")
+        }
+        let expectedUID = getuid()
+        guard parentStat.st_uid == expectedUID else {
+            return .securityFailure(
+                "Socket parent directory \(parentPath) is owned by uid \(parentStat.st_uid), expected \(expectedUID)"
+            )
+        }
+        let mode = parentStat.st_mode & 0o777
+        guard mode == 0o700 else {
+            return .securityFailure(
+                String(format: "Socket parent directory %@ has insecure mode %04o, expected 0700", parentPath, mode)
+            )
+        }
+
+        var sockStat = stat()
+        if lstat(socketPath, &sockStat) == 0, (sockStat.st_mode & S_IFMT) == S_IFLNK {
+            return .securityFailure("Refusing symlink socket path: \(socketPath)")
+        }
+
+        return nil
+    }
+
+    private static func verifyServerPeerCredentials(socketFD: Int32) -> String? {
+        var cred = xucred()
+        var len = socklen_t(MemoryLayout<xucred>.size)
+        let rc = getsockopt(socketFD, SOL_LOCAL, LOCAL_PEERCRED, &cred, &len)
+        guard rc == 0 else {
+            let err = errno
+            return "Failed to verify server peer credentials: \(String(cString: strerror(err))) (errno \(err))"
+        }
+        guard len == socklen_t(MemoryLayout<xucred>.size),
+              cred.cr_version == XUCRED_VERSION
+        else {
+            return "Server returned invalid peer credentials structure"
+        }
+        let expectedUID = getuid()
+        guard cred.cr_uid == expectedUID else {
+            return "Refusing connection to server owned by uid \(cred.cr_uid), expected \(expectedUID)"
+        }
+        return nil
+    }
+
     private static func connectUnixSocket(path: String) -> SocketConnectResult {
+        if let dirError = verifySecureSocketParentDirectory(for: path) {
+            return dirError
+        }
+
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             return .failed(errno)
@@ -261,6 +341,10 @@ struct BridgeMain {
                 }
             }
             if rc == 0 {
+                if let credError = verifyServerPeerCredentials(socketFD: fd) {
+                    Darwin.close(fd)
+                    return .securityFailure(credError)
+                }
                 return .connected(fd)
             }
             let err = errno
@@ -272,13 +356,17 @@ struct BridgeMain {
         }
     }
 
+    private static func isValidAppBundleDirectory(path: String) -> Bool {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        guard url.pathExtension == "app" else { return false }
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
     private static func resolveAppBundlePath(explicit: String?) -> String? {
         if let explicit, !explicit.isEmpty {
             let url = URL(fileURLWithPath: explicit).standardizedFileURL
-            if FileManager.default.fileExists(atPath: url.path) {
-                return url.path
-            }
-            return nil
+            return isValidAppBundleDirectory(path: url.path) ? url.path : nil
         }
 
         let executableRaw = Bundle.main.executablePath ?? CommandLine.arguments[0]
@@ -291,9 +379,7 @@ struct BridgeMain {
         let contentsDir = macOSDir.deletingLastPathComponent()
         guard contentsDir.lastPathComponent == "Contents" else { return nil }
         let bundleDir = contentsDir.deletingLastPathComponent()
-        guard bundleDir.pathExtension == "app" else { return nil }
-        guard FileManager.default.fileExists(atPath: bundleDir.path) else { return nil }
-        return bundleDir.path
+        return isValidAppBundleDirectory(path: bundleDir.path) ? bundleDir.path : nil
     }
 
     private static func launchAppInBackground(bundlePath: String) -> String? {
@@ -303,16 +389,25 @@ struct BridgeMain {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exited.signal()
+        }
         do {
             try process.run()
-            process.waitUntilExit()
-            if process.terminationStatus != 0 {
-                return "/usr/bin/open exited with status \(process.terminationStatus)"
-            }
-            return nil
         } catch {
             return error.localizedDescription
         }
+        if exited.wait(timeout: .now() + .seconds(5)) == .timedOut {
+            process.terminate()
+            _ = exited.wait(timeout: .now() + .milliseconds(500))
+            return "/usr/bin/open timed out after 5 seconds"
+        }
+        if process.terminationStatus != 0 {
+            return "/usr/bin/open exited with status \(process.terminationStatus)"
+        }
+        return nil
     }
 
     private static func runFullDuplexRelay(socketFD: Int32) -> Int32 {
@@ -400,9 +495,10 @@ struct BridgeMain {
 
             if stdinSlot >= 0 {
                 let revents = pollFDs[stdinSlot].revents
-                if (revents & Int16(POLLNVAL)) != 0 {
+                if (revents & Int16(POLLNVAL | POLLERR)) != 0
+                    || ((revents & Int16(POLLHUP)) != 0 && (revents & Int16(POLLIN)) == 0) {
                     stdinEOF = true
-                } else if (revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                } else if (revents & Int16(POLLIN)) != 0 {
                     let n = scratch.withUnsafeMutableBytes { rawBuffer in
                         Darwin.read(STDIN_FILENO, rawBuffer.baseAddress, rawBuffer.count)
                     }
@@ -415,7 +511,11 @@ struct BridgeMain {
                         stdinEOF = true
                     } else {
                         let err = errno
-                        if err != EAGAIN && err != EWOULDBLOCK && err != EINTR {
+                        if err == EAGAIN || err == EWOULDBLOCK {
+                            if (revents & Int16(POLLHUP)) != 0 {
+                                stdinEOF = true
+                            }
+                        } else if err != EINTR {
                             stdinEOF = true
                         }
                     }
@@ -424,37 +524,58 @@ struct BridgeMain {
 
             if socketSlot >= 0 {
                 let revents = pollFDs[socketSlot].revents
-                if (revents & Int16(POLLNVAL)) != 0 {
+                if (revents & Int16(POLLNVAL | POLLERR)) != 0 {
                     socketEOF = true
                     socketWriteShutDown = true
                     toSocket.clear()
                 } else {
-                    if !toSocket.isEmpty && !socketWriteShutDown && (revents & Int16(POLLOUT | POLLERR | POLLHUP)) != 0 {
-                        let written = toSocket.writeAvailable(to: socketFD)
-                        if written < 0 {
-                            let err = errno
-                            if err != EAGAIN && err != EWOULDBLOCK && err != EINTR {
+                    if !toSocket.isEmpty && !socketWriteShutDown && (revents & Int16(POLLOUT | POLLHUP)) != 0 {
+                        if (revents & Int16(POLLHUP)) != 0 && (revents & Int16(POLLOUT)) == 0 {
+                            socketWriteShutDown = true
+                            toSocket.clear()
+                        } else {
+                            let written = toSocket.writeAvailable(to: socketFD)
+                            if written == 0 {
                                 socketWriteShutDown = true
                                 toSocket.clear()
+                            } else if written < 0 {
+                                let err = errno
+                                if err == EAGAIN || err == EWOULDBLOCK {
+                                    if (revents & Int16(POLLHUP)) != 0 {
+                                        socketWriteShutDown = true
+                                        toSocket.clear()
+                                    }
+                                } else if err != EINTR {
+                                    socketWriteShutDown = true
+                                    toSocket.clear()
+                                }
                             }
                         }
                     }
 
-                    if !socketEOF && (revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                        let n = scratch.withUnsafeMutableBytes { rawBuffer in
-                            Darwin.read(socketFD, rawBuffer.baseAddress, rawBuffer.count)
-                        }
-                        if n > 0 {
-                            scratch.withUnsafeBufferPointer { fullBuffer in
-                                let slice = UnsafeBufferPointer(start: fullBuffer.baseAddress, count: n)
-                                toStdout.append(slice)
-                            }
-                        } else if n == 0 {
+                    if !socketEOF && toStdout.count < maxQueuedBytes && (revents & Int16(POLLIN | POLLHUP)) != 0 {
+                        if (revents & Int16(POLLIN)) == 0 {
                             socketEOF = true
                         } else {
-                            let err = errno
-                            if err != EAGAIN && err != EWOULDBLOCK && err != EINTR {
+                            let n = scratch.withUnsafeMutableBytes { rawBuffer in
+                                Darwin.read(socketFD, rawBuffer.baseAddress, rawBuffer.count)
+                            }
+                            if n > 0 {
+                                scratch.withUnsafeBufferPointer { fullBuffer in
+                                    let slice = UnsafeBufferPointer(start: fullBuffer.baseAddress, count: n)
+                                    toStdout.append(slice)
+                                }
+                            } else if n == 0 {
                                 socketEOF = true
+                            } else {
+                                let err = errno
+                                if err == EAGAIN || err == EWOULDBLOCK {
+                                    if (revents & Int16(POLLHUP)) != 0 {
+                                        socketEOF = true
+                                    }
+                                } else if err != EINTR {
+                                    socketEOF = true
+                                }
                             }
                         }
                     }
@@ -463,13 +584,20 @@ struct BridgeMain {
 
             if stdoutSlot >= 0 {
                 let revents = pollFDs[stdoutSlot].revents
-                if (revents & Int16(POLLNVAL)) != 0 {
+                if (revents & Int16(POLLNVAL | POLLERR)) != 0
+                    || ((revents & Int16(POLLHUP)) != 0 && (revents & Int16(POLLOUT)) == 0) {
                     stdoutBroken = true
-                } else if !toStdout.isEmpty && (revents & Int16(POLLOUT | POLLERR | POLLHUP)) != 0 {
+                } else if !toStdout.isEmpty && (revents & Int16(POLLOUT | POLLHUP)) != 0 {
                     let written = toStdout.writeAvailable(to: STDOUT_FILENO)
-                    if written < 0 {
+                    if written == 0 {
+                        stdoutBroken = true
+                    } else if written < 0 {
                         let err = errno
-                        if err != EAGAIN && err != EWOULDBLOCK && err != EINTR {
+                        if err == EAGAIN || err == EWOULDBLOCK {
+                            if (revents & Int16(POLLHUP)) != 0 {
+                                stdoutBroken = true
+                            }
+                        } else if err != EINTR {
                             stdoutBroken = true
                         }
                     }

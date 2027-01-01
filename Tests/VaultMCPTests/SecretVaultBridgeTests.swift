@@ -274,6 +274,90 @@ final class SecretVaultBridgeTests: XCTestCase {
         XCTAssertTrue(result.stderrText.contains("Unknown argument"))
     }
 
+    func testEmptySocketAndInvalidAppBundleFlagsRejectedWithExit2() throws {
+        let bridgePath = try locateBridgeExecutable()
+
+        let emptySocket = try Self.runBridge(
+            bridgePath: bridgePath,
+            arguments: ["--socket", "", "--no-autolaunch"],
+            stdinPayload: Data()
+        )
+        XCTAssertEqual(emptySocket.exitCode, 2)
+        XCTAssertTrue(emptySocket.stdoutText.isEmpty)
+        XCTAssertTrue(emptySocket.stderrText.contains("--socket"))
+
+        let invalidBundle = try Self.runBridge(
+            bridgePath: bridgePath,
+            arguments: ["--app-bundle", "/tmp/does-not-exist.txt", "--no-autolaunch"],
+            stdinPayload: Data()
+        )
+        XCTAssertEqual(invalidBundle.exitCode, 2)
+        XCTAssertTrue(invalidBundle.stdoutText.isEmpty)
+        XCTAssertTrue(invalidBundle.stderrText.contains("--app-bundle"))
+    }
+
+    func testBridgeRejectsInsecureMode0755ParentDirectory() throws {
+        let bridgePath = try locateBridgeExecutable()
+        let (dir, _, _) = try makeWorkspace()
+        let insecureDir = dir.appendingPathComponent("open-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: insecureDir, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(insecureDir.path, 0o755), 0)
+
+        let socketPath = insecureDir.appendingPathComponent("v.sock").path
+        let listenerFD = try Self.bindListeningUnixSocket(path: socketPath)
+        defer {
+            Darwin.close(listenerFD)
+            _ = unlink(socketPath)
+        }
+
+        let result = try Self.runBridge(
+            bridgePath: bridgePath,
+            arguments: ["--socket", socketPath, "--no-autolaunch"],
+            stdinPayload: Data(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.utf8) + Data([0x0A])
+        )
+        XCTAssertNotEqual(result.exitCode, 0)
+        XCTAssertTrue(result.stdoutText.isEmpty)
+        XCTAssertTrue(result.stderrText.contains("insecure mode 0755"), "Unexpected stderr: \(result.stderrText)")
+
+        var pfd = pollfd(fd: listenerFD, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(Darwin.poll(&pfd, 1, 50), 0, "Bridge must not connect to socket inside 0755 parent directory")
+    }
+
+    func testBridgeRejectsSymlinkParentDirectory() throws {
+        let bridgePath = try locateBridgeExecutable()
+        let (dir, _, _) = try makeWorkspace()
+        let realDir = dir.appendingPathComponent("real-dir", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: realDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        XCTAssertEqual(chmod(realDir.path, 0o700), 0)
+
+        let realSocketPath = realDir.appendingPathComponent("v.sock").path
+        let listenerFD = try Self.bindListeningUnixSocket(path: realSocketPath)
+        defer {
+            Darwin.close(listenerFD)
+            _ = unlink(realSocketPath)
+        }
+
+        let symlinkDir = dir.appendingPathComponent("sym-dir")
+        XCTAssertEqual(symlink(realDir.path, symlinkDir.path), 0)
+        let symlinkSocketPath = symlinkDir.appendingPathComponent("v.sock").path
+
+        let result = try Self.runBridge(
+            bridgePath: bridgePath,
+            arguments: ["--socket", symlinkSocketPath, "--no-autolaunch"],
+            stdinPayload: Data(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.utf8) + Data([0x0A])
+        )
+        XCTAssertNotEqual(result.exitCode, 0)
+        XCTAssertTrue(result.stdoutText.isEmpty)
+        XCTAssertTrue(result.stderrText.contains("symlink"), "Unexpected stderr: \(result.stderrText)")
+
+        var pfd = pollfd(fd: listenerFD, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(Darwin.poll(&pfd, 1, 50), 0, "Bridge must not connect through symlink parent directory")
+    }
+
     func testBridgeBinaryLinksZeroForbiddenFrameworks() throws {
         let bridgePath = try locateBridgeExecutable()
         let process = Process()
@@ -323,7 +407,6 @@ final class SecretVaultBridgeTests: XCTestCase {
 
         try process.run()
 
-        // Write large stdin payloads asynchronously while draining stdout/stderr so pipes cannot deadlock.
         let writeGroup = DispatchGroup()
         writeGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -358,6 +441,34 @@ final class SecretVaultBridgeTests: XCTestCase {
         let result = try XCTUnwrap(envelope["result"]?.objectValue)
         let text = try XCTUnwrap(result["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
         return try decodeJSONObject(text)
+    }
+
+    private static func bindListeningUnixSocket(path: String) throws -> Int32 {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
+            for (idx, b) in bytes.enumerated() {
+                buf[idx] = b
+            }
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRC == 0, Darwin.listen(fd, 8) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return fd
     }
 
     private static func cleanupKeychainService(_ service: String) {

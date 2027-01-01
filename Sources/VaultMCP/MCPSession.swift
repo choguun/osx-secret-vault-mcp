@@ -11,10 +11,13 @@ internal enum SocketFrame: Equatable, Sendable {
 
 internal enum SocketChannelError: Error, Sendable {
     case writeFailed(errno: Int32)
+    case writeTimedOut
     case closed
 }
 
 internal final class SocketChannel: @unchecked Sendable {
+    static let defaultWriteTimeout: DispatchTimeInterval = .seconds(30)
+
     private static let readChunkSize = 16 * 1024
     private static let hardDiscardLimit = MCPProtocol.maxLineBytes * 4
 
@@ -41,6 +44,7 @@ internal final class SocketChannel: @unchecked Sendable {
 
     private let fd: Int32
     private let maxLineBytes: Int
+    private let writeTimeout: DispatchTimeInterval
     private let queue: DispatchQueue
     private let readSource: DispatchSourceRead
     private let fdCoordinator: FDCloseCoordinator
@@ -56,13 +60,19 @@ internal final class SocketChannel: @unchecked Sendable {
     private var readContinuation: CheckedContinuation<SocketFrame?, Never>?
 
     private var activeWriteSource: DispatchSourceWrite?
+    private var activeWriteTimeout: DispatchWorkItem?
     private var writeContinuation: CheckedContinuation<Void, any Error>?
     private var writeData = Data()
     private var writeOffset = 0
 
-    init(fd: Int32, maxLineBytes: Int = MCPProtocol.maxLineBytes) {
+    init(
+        fd: Int32,
+        maxLineBytes: Int = MCPProtocol.maxLineBytes,
+        writeTimeout: DispatchTimeInterval = SocketChannel.defaultWriteTimeout
+    ) {
         self.fd = fd
         self.maxLineBytes = maxLineBytes
+        self.writeTimeout = writeTimeout
         self.queue = DispatchQueue(label: "com.choguun.osx-secret-vault-mcp.session.\(fd)")
 
         let flags = fcntl(fd, F_GETFL, 0)
@@ -85,6 +95,7 @@ internal final class SocketChannel: @unchecked Sendable {
 
     deinit {
         if !isClosed {
+            activeWriteTimeout?.cancel()
             if !isReadSourceResumed {
                 readSource.resume()
             }
@@ -136,7 +147,6 @@ internal final class SocketChannel: @unchecked Sendable {
     }
 
     func close() {
-        // Strong capture ensures closeOnQueue executes even if the caller immediately drops channel.
         queue.async {
             self.closeOnQueue()
         }
@@ -150,15 +160,11 @@ internal final class SocketChannel: @unchecked Sendable {
             readContinuation = nil
             cont.resume(returning: nil)
         }
+        cancelWriteSourceAndTimeout()
         if let cont = writeContinuation {
             writeContinuation = nil
             writeData.removeAll(keepingCapacity: false)
             cont.resume(throwing: SocketChannelError.closed)
-        }
-
-        if let writeSource = activeWriteSource {
-            activeWriteSource = nil
-            writeSource.cancel()
         }
 
         // DispatchSource must not be cancelled while suspended or libdispatch aborts on deallocation.
@@ -313,43 +319,63 @@ internal final class SocketChannel: @unchecked Sendable {
                     installWriteSourceIfNeeded()
                     return
                 }
-                cancelWriteSourceIfNeeded()
-                let cont = writeContinuation
-                writeContinuation = nil
-                writeData.removeAll(keepingCapacity: false)
-                cont?.resume(throwing: SocketChannelError.writeFailed(errno: err))
+                failPendingWrite(SocketChannelError.writeFailed(errno: err))
                 return
             } else {
-                break
+                failPendingWrite(SocketChannelError.writeFailed(errno: EIO))
+                return
             }
         }
 
-        cancelWriteSourceIfNeeded()
+        cancelWriteSourceAndTimeout()
         let cont = writeContinuation
         writeContinuation = nil
         writeData.removeAll(keepingCapacity: false)
         cont?.resume()
     }
 
-    private func installWriteSourceIfNeeded() {
-        guard activeWriteSource == nil else { return }
-        let coordinator = fdCoordinator
-        coordinator.addSource()
-        let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
-        source.setEventHandler { [weak self] in
-            self?.drainPendingWrite()
-        }
-        source.setCancelHandler {
-            coordinator.sourceDidCancel()
-        }
-        activeWriteSource = source
-        source.resume()
+    private func failPendingWrite(_ error: SocketChannelError) {
+        cancelWriteSourceAndTimeout()
+        let cont = writeContinuation
+        writeContinuation = nil
+        writeData.removeAll(keepingCapacity: false)
+        cont?.resume(throwing: error)
     }
 
-    private func cancelWriteSourceIfNeeded() {
-        guard let source = activeWriteSource else { return }
-        activeWriteSource = nil
-        source.cancel()
+    private func installWriteSourceIfNeeded() {
+        if activeWriteSource == nil {
+            let coordinator = fdCoordinator
+            coordinator.addSource()
+            let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+            source.setEventHandler { [weak self] in
+                self?.drainPendingWrite()
+            }
+            source.setCancelHandler {
+                coordinator.sourceDidCancel()
+            }
+            activeWriteSource = source
+            source.resume()
+        }
+
+        if activeWriteTimeout == nil {
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                guard let self, !self.isClosed, self.writeContinuation != nil else { return }
+                self.failPendingWrite(.writeTimedOut)
+            }
+            activeWriteTimeout = timeoutItem
+            queue.asyncAfter(deadline: .now() + writeTimeout, execute: timeoutItem)
+        }
+    }
+
+    private func cancelWriteSourceAndTimeout() {
+        if let timeoutItem = activeWriteTimeout {
+            activeWriteTimeout = nil
+            timeoutItem.cancel()
+        }
+        if let source = activeWriteSource {
+            activeWriteSource = nil
+            source.cancel()
+        }
     }
 }
 
@@ -365,6 +391,7 @@ internal enum MCPSession {
         }
 
         var peer = initialPeer
+        var isInitialized = false
 
         while !Task.isCancelled {
             guard let frame = await channel.nextFrame() else {
@@ -395,6 +422,7 @@ internal enum MCPSession {
                     responseBytes = await dispatch(
                         request: request,
                         peer: &peer,
+                        isInitialized: &isInitialized,
                         vault: vault,
                         onPeerUpdated: onPeerUpdated
                     )
@@ -414,11 +442,21 @@ internal enum MCPSession {
     private static func dispatch(
         request: JSONRPCRequest,
         peer: inout AgentPeer,
+        isInitialized: inout Bool,
         vault: Vault,
         onPeerUpdated: @escaping @Sendable (AgentPeer) async -> Void
     ) async -> Data? {
         switch request.method {
         case "initialize":
+            if isInitialized {
+                guard let id = request.id else { return nil }
+                return MCPProtocol.encodeErrorResponse(
+                    id: id,
+                    code: MCPProtocol.invalidRequestCode,
+                    message: "Invalid Request: session is already initialized"
+                )
+            }
+            isInitialized = true
             let (negotiatedVersion, clientInfo) = MCPProtocol.parseInitializeParams(request.params)
             if let clientInfo {
                 peer.reportedClientName = clientInfo.name
@@ -458,23 +496,32 @@ internal enum MCPSession {
                 )
             }
             guard let tool = MCPTool(rawValue: toolName) else {
+                let safeName = MCPProtocol.sanitizeDisplayString(toolName)
                 return MCPProtocol.encodeErrorResponse(
                     id: id,
                     code: MCPProtocol.invalidParamsCode,
-                    message: "Unknown tool: \(toolName)"
+                    message: "Unknown tool: \(safeName)"
                 )
             }
 
             let toolArguments: [String: JSONValue]
-            if let rawArgs = request.params["arguments"], rawArgs != .null {
-                guard case .object(let dict) = rawArgs else {
+            if let rawArgs = request.params["arguments"] {
+                switch rawArgs {
+                case .object(let dict):
+                    toolArguments = dict
+                case .null:
+                    return MCPProtocol.encodeErrorResponse(
+                        id: id,
+                        code: MCPProtocol.invalidRequestCode,
+                        message: "Invalid Request: parameter 'arguments' must not be null"
+                    )
+                default:
                     return MCPProtocol.encodeErrorResponse(
                         id: id,
                         code: MCPProtocol.invalidParamsCode,
                         message: "Parameter 'arguments' must be a JSON object"
                     )
                 }
-                toolArguments = dict
             } else {
                 toolArguments = [:]
             }
@@ -495,10 +542,11 @@ internal enum MCPSession {
 
         default:
             guard let id = request.id else { return nil }
+            let safeMethod = MCPProtocol.sanitizeDisplayString(request.method)
             return MCPProtocol.encodeErrorResponse(
                 id: id,
                 code: MCPProtocol.methodNotFoundCode,
-                message: "Method not found: \(request.method)"
+                message: "Method not found: \(safeMethod)"
             )
         }
     }

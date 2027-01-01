@@ -354,7 +354,7 @@ internal enum MCPTool: String, CaseIterable, Sendable {
         dict["key_id"] = .string(lease.keyID.rawValue.uuidString)
         dict["label"] = .string(lease.label)
         dict["fingerprint"] = .string(lease.fingerprint.maskedDisplay)
-        dict["epoch"] = .int(Int64(clamping: lease.epoch.rawValue))
+        dict["epoch"] = .unsigned(lease.epoch.rawValue)
         dict["secret"] = .string(lease.secret.exposeUTF8())
         dict["env_sync"] = .array(envSync)
         return .object(dict)
@@ -417,7 +417,7 @@ internal enum MCPTool: String, CaseIterable, Sendable {
             "display_name": .string(summary.displayName),
             "note": .string(summary.note),
             "total_key_count": .int(Int64(summary.totalKeyCount)),
-            "epoch": .int(Int64(clamping: summary.epoch.rawValue)),
+            "epoch": .unsigned(summary.epoch.rawValue),
             "access_policy": .string(encodeAccessPolicy(summary.accessPolicy)),
             "env_sync_target_count": .int(Int64(summary.envSyncTargetCount)),
             "has_env_sync_error": .bool(summary.hasEnvSyncError),
@@ -434,7 +434,7 @@ internal enum MCPTool: String, CaseIterable, Sendable {
             "pool": .string(status.slug.rawValue),
             "display_name": .string(status.displayName),
             "note": .string(status.note),
-            "epoch": .int(Int64(clamping: status.epoch.rawValue)),
+            "epoch": .unsigned(status.epoch.rawValue),
             "access_policy": .string(encodeAccessPolicy(status.accessPolicy)),
             "cooldown_policy": .object([
                 "base_seconds": .int(Int64(status.cooldownPolicy.baseSeconds)),
@@ -522,17 +522,20 @@ internal enum MCPTool: String, CaseIterable, Sendable {
         }
     }
 
+    private static func hiddenOrMissingPoolError() -> MCPToolCallResult {
+        MCPToolCallResult(
+            payload: .object([
+                "code": .string("pool_not_found"),
+                "message": .string("Pool not found"),
+            ]),
+            isError: true
+        )
+    }
+
     private static func mapVaultError(_ error: VaultError) -> MCPToolCallResult {
         switch error {
         case .poolNotFound, .poolIDNotFound:
-            // Identical payload for hidden and nonexistent pools prevents pool-name enumeration.
-            return MCPToolCallResult(
-                payload: .object([
-                    "code": .string("pool_not_found"),
-                    "message": .string("Pool not found"),
-                ]),
-                isError: true
-            )
+            return hiddenOrMissingPoolError()
 
         case .keyNotFound:
             return MCPToolCallResult(

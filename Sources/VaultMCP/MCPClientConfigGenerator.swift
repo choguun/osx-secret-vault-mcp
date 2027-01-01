@@ -119,17 +119,27 @@ public enum MCPClientConfigGenerator {
         """
     }
 
-    private static func escapeQuotedString(_ raw: String) -> String {
+    internal static func escapeQuotedString(_ raw: String) -> String {
         var result = ""
         result.reserveCapacity(raw.count)
         for scalar in raw.unicodeScalars {
-            switch scalar {
-            case "\\":
+            switch scalar.value {
+            case 0x5C:
                 result.append("\\\\")
-            case "\"":
+            case 0x22:
                 result.append("\\\"")
-            case "\t":
+            case 0x08:
+                result.append("\\b")
+            case 0x09:
                 result.append("\\t")
+            case 0x0A:
+                result.append("\\n")
+            case 0x0C:
+                result.append("\\f")
+            case 0x0D:
+                result.append("\\r")
+            case 0x00...0x1F, 0x7F:
+                result.append(String(format: "\\u%04X", scalar.value))
             default:
                 result.unicodeScalars.append(scalar)
             }
