@@ -29,14 +29,12 @@ public final class SystemPasteboardDriver: PasteboardDriver {
     }
 
     public func writeConcealedString(_ value: String) -> Int {
-        pasteboard.clearContents()
-        pasteboard.declareTypes(
-            [.string, ClipboardGuard.transientType, ClipboardGuard.concealedType],
-            owner: nil
-        )
-        pasteboard.setString(value, forType: .string)
-        pasteboard.setData(Data(), forType: ClipboardGuard.transientType)
-        pasteboard.setData(Data(), forType: ClipboardGuard.concealedType)
+        _ = pasteboard.prepareForNewContents(with: .currentHostOnly)
+        let item = NSPasteboardItem()
+        item.setString(value, forType: .string)
+        item.setData(Data(), forType: ClipboardGuard.transientType)
+        item.setData(Data(), forType: ClipboardGuard.concealedType)
+        _ = pasteboard.writeObjects([item])
         return pasteboard.changeCount
     }
 

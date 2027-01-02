@@ -100,7 +100,7 @@ final class EnvFilePatcherTests: XCTestCase {
             secret: withSingleQuote,
             format: .dotenv
         )
-        XCTAssertEqual(dotenvDoubleQuoted, #"API_KEY="it's\\a\"b$HOME`id`""# + "\n")
+        XCTAssertEqual(dotenvDoubleQuoted, #"API_KEY="it's\\a\"b\$HOME\`id\`""# + "\n")
 
         let withCombiningAfterSingleQuote = try SecretMaterial("a'\u{0301}b$HOME")
         let dotenvCombining = try EnvFilePatcher.patch(
@@ -109,7 +109,7 @@ final class EnvFilePatcherTests: XCTestCase {
             secret: withCombiningAfterSingleQuote,
             format: .dotenv
         )
-        XCTAssertEqual(dotenvCombining, "API_KEY=\"a'\u{0301}b$HOME\"\n")
+        XCTAssertEqual(dotenvCombining, "API_KEY=\"a'\u{0301}b\\$HOME\"\n")
 
         let shellExport = try EnvFilePatcher.patch(
             existingContent: "",
@@ -164,5 +164,28 @@ final class EnvFilePatcherTests: XCTestCase {
                 XCTAssertEqual(error as? EnvPatchError, .unsupportedMultilineSecret)
             }
         }
+    }
+
+    func testMatchesIndentedAssignmentsWithLeadingSpacesAndTabs() throws {
+        let variable = try EnvVarName("OPENAI_API_KEY")
+        let secret = try SecretMaterial("sk-indented-new")
+
+        let indentedDotenv = "  OPENAI_API_KEY=old\nOTHER=1\n"
+        let patchedDotenv = try EnvFilePatcher.patch(
+            existingContent: indentedDotenv,
+            variable: variable,
+            secret: secret,
+            format: .dotenv
+        )
+        XCTAssertEqual(patchedDotenv, "OPENAI_API_KEY='sk-indented-new'\nOTHER=1\n")
+
+        let indentedExport = "\t  export   OPENAI_API_KEY=old\nOTHER=1\n"
+        let patchedExport = try EnvFilePatcher.patch(
+            existingContent: indentedExport,
+            variable: variable,
+            secret: secret,
+            format: .shellExport
+        )
+        XCTAssertEqual(patchedExport, "export OPENAI_API_KEY=\"sk-indented-new\"\nOTHER=1\n")
     }
 }

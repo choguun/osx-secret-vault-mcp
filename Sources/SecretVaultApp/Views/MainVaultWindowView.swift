@@ -5,7 +5,6 @@ import VaultMCP
 
 public struct MainVaultWindowView: View {
     @Bindable public var model: VaultAppModel
-    @State private var showingCreatePool = false
 
     public init(model: VaultAppModel) {
         self.model = model
@@ -36,8 +35,11 @@ public struct MainVaultWindowView: View {
             }
         }
         .frame(minWidth: 920, idealWidth: 1060, minHeight: 620, idealHeight: 700)
-        .sheet(isPresented: $showingCreatePool) {
+        .sheet(isPresented: $model.isPresentingCreatePool) {
             PoolEditorSheet(model: model, editingPool: nil)
+        }
+        .sheet(item: $model.activeBackupSheet) { mode in
+            BackupSheet(model: model, mode: mode)
         }
         .sheet(item: $model.pendingKeyReplacement) { target in
             if let pool = model.snapshot.pool(id: target.poolID),
@@ -116,7 +118,7 @@ public struct MainVaultWindowView: View {
 
             HStack {
                 Button {
-                    showingCreatePool = true
+                    model.isPresentingCreatePool = true
                 } label: {
                     Label("New Pool", systemImage: "plus")
                         .frame(maxWidth: .infinity)
@@ -161,6 +163,7 @@ public struct MainVaultWindowView: View {
             Circle()
                 .fill(readinessColor(for: readiness))
                 .frame(width: 9, height: 9)
+                .accessibilityLabel(readinessAccessibilityLabel(for: readiness))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(pool.displayName)
@@ -178,6 +181,7 @@ public struct MainVaultWindowView: View {
                 Image(systemName: policyIconName(for: pool.accessPolicy))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .accessibilityLabel(VaultAppModel.formatPolicyLabel(pool.accessPolicy))
                 Text("\(pool.slots.count)")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -252,6 +256,7 @@ public struct MainVaultWindowView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
+                    .accessibilityLabel("Dismiss banner")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -283,7 +288,7 @@ public struct MainVaultWindowView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    showingCreatePool = true
+                    model.isPresentingCreatePool = true
                 } label: {
                     Label("Create Pool", systemImage: "plus")
                 }
@@ -330,6 +335,22 @@ func readinessColor(for readiness: PoolReadiness) -> Color {
     }
 }
 
+func readinessAccessibilityLabel(for readiness: PoolReadiness) -> String {
+    switch readiness {
+    case .ready(_, let healthyCount, let coolingDownCount):
+        if coolingDownCount > 0 {
+            return "Ready, \(healthyCount) healthy, \(coolingDownCount) cooling down"
+        }
+        return "Ready, \(healthyCount) healthy"
+    case .allExhausted(_, let coolingDownCount):
+        return "All exhausted, \(coolingDownCount) cooling down"
+    case .allUnavailable:
+        return "All keys unavailable"
+    case .empty:
+        return "Empty pool"
+    }
+}
+
 struct StatusPill: View {
     let text: String
     let tint: Color
@@ -360,6 +381,7 @@ struct MCPStatusPill: View {
             Circle()
                 .fill(dotColor)
                 .frame(width: 8, height: 8)
+                .accessibilityLabel(label)
             Text(label)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)

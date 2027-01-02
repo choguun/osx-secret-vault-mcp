@@ -33,6 +33,19 @@ public struct PoolDetailView: View {
         pool.slots.filter { PoolStateMachine.isEligible($0, at: model.displayNow) }.count
     }
 
+    private func modalID(_ suffix: String, for poolID: PoolID? = nil) -> String {
+        let resolvedID = poolID ?? pool.id
+        return "poolDetail.\(resolvedID.rawValue.uuidString).\(suffix)"
+    }
+
+    private func clearChildModals(for poolID: PoolID) {
+        model.setChildModalActive(modalID("editPool", for: poolID), isActive: false)
+        model.setChildModalActive(modalID("addKey", for: poolID), isActive: false)
+        model.setChildModalActive(modalID("editSlot", for: poolID), isActive: false)
+        model.setChildModalActive(modalID("deletePool", for: poolID), isActive: false)
+        model.setChildModalActive(modalID("deleteKey", for: poolID), isActive: false)
+    }
+
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -91,6 +104,32 @@ public struct PoolDetailView: View {
         } message: { slot in
             Text("Delete '\(slot.label)' (\(slot.fingerprint.maskedDisplay)) from '\(pool.displayName)'? Its secret will be permanently removed from the macOS Login Keychain.")
         }
+        .onChange(of: showingEditPool) { _, isActive in
+            model.setChildModalActive(modalID("editPool"), isActive: isActive)
+        }
+        .onChange(of: showingAddKey) { _, isActive in
+            model.setChildModalActive(modalID("addKey"), isActive: isActive)
+        }
+        .onChange(of: editingSlot != nil) { _, isActive in
+            model.setChildModalActive(modalID("editSlot"), isActive: isActive)
+        }
+        .onChange(of: confirmingDeletePool) { _, isActive in
+            model.setChildModalActive(modalID("deletePool"), isActive: isActive)
+        }
+        .onChange(of: keyPendingDeletion != nil) { _, isActive in
+            model.setChildModalActive(modalID("deleteKey"), isActive: isActive)
+        }
+        .onChange(of: pool.id) { oldID, _ in
+            clearChildModals(for: oldID)
+            showingEditPool = false
+            showingAddKey = false
+            editingSlot = nil
+            confirmingDeletePool = false
+            keyPendingDeletion = nil
+        }
+        .onDisappear {
+            clearChildModals(for: pool.id)
+        }
     }
 
     private var headerCard: some View {
@@ -138,6 +177,7 @@ public struct PoolDetailView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(model.isBusy || eligibleKeyCount < 2)
+                        .accessibilityLabel("Rotate active key for \(pool.displayName)")
 
                         Button {
                             showingEditPool = true
@@ -155,6 +195,7 @@ public struct PoolDetailView: View {
                         .buttonStyle(.bordered)
                         .disabled(model.isBusy)
                         .help("Delete Pool")
+                        .accessibilityLabel("Delete Pool \(pool.displayName)")
                     }
                 }
 
@@ -341,6 +382,7 @@ public struct PoolDetailView: View {
                         .buttonStyle(.borderless)
                         .disabled(index == 0 || model.isBusy)
                         .help("Move Up")
+                        .accessibilityLabel("Move \(slot.label) up")
 
                         Button {
                             moveSlot(from: index, to: index + 1)
@@ -352,6 +394,7 @@ public struct PoolDetailView: View {
                         .buttonStyle(.borderless)
                         .disabled(index + 1 >= pool.slots.count || model.isBusy)
                         .help("Move Down")
+                        .accessibilityLabel("Move \(slot.label) down")
                     }
                 }
                 .frame(width: 44)
@@ -440,6 +483,7 @@ public struct PoolDetailView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(model.isBusy)
+                .accessibilityLabel("Copy \(slot.label) secret")
 
                 if canResetCooldown {
                     Button {
@@ -493,6 +537,7 @@ public struct PoolDetailView: View {
                 .controlSize(.small)
                 .disabled(model.isBusy)
                 .help("Delete Key")
+                .accessibilityLabel("Delete key \(slot.label)")
             }
             .padding(.leading, 56)
         }

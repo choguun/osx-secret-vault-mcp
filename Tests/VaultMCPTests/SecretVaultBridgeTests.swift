@@ -274,6 +274,32 @@ final class SecretVaultBridgeTests: XCTestCase {
         XCTAssertTrue(result.stderrText.contains("Unknown argument"))
     }
 
+    func testHelpAndVersionFlagsExitZeroWithStdoutOnly() throws {
+        let bridgePath = try locateBridgeExecutable()
+
+        for flag in ["-h", "--help"] {
+            let result = try Self.runBridge(
+                bridgePath: bridgePath,
+                arguments: [flag],
+                stdinPayload: Data()
+            )
+            XCTAssertEqual(result.exitCode, 0)
+            XCTAssertTrue(result.stderrText.isEmpty)
+            XCTAssertTrue(result.stdoutText.contains("Usage: secret-vault-mcp"))
+            XCTAssertTrue(result.stdoutText.contains("--connect-timeout"))
+            XCTAssertTrue(result.stdoutText.contains("10.0"))
+        }
+
+        let versionResult = try Self.runBridge(
+            bridgePath: bridgePath,
+            arguments: ["--version"],
+            stdinPayload: Data()
+        )
+        XCTAssertEqual(versionResult.exitCode, 0)
+        XCTAssertTrue(versionResult.stderrText.isEmpty)
+        XCTAssertTrue(versionResult.stdoutText.contains("0.1.0"))
+    }
+
     func testEmptySocketAndInvalidAppBundleFlagsRejectedWithExit2() throws {
         let bridgePath = try locateBridgeExecutable()
 

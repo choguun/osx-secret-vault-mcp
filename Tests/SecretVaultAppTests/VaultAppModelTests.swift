@@ -809,6 +809,533 @@ final class VaultAppModelTests: XCTestCase {
         XCTAssertEqual(driver.readString(), "keep-user-text")
     }
 
+    func testSystemPasteboardDriverWritesConcealedTypesWithCurrentHostOnlyAndClears() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        let driver = SystemPasteboardDriver(pasteboard: pasteboard)
+        let beforeCount = driver.changeCount
+        let writtenCount = driver.writeConcealedString("sk-isolated-pasteboard-11112222")
+
+        XCTAssertGreaterThan(writtenCount, beforeCount)
+        XCTAssertEqual(driver.changeCount, writtenCount)
+        XCTAssertEqual(driver.readString(), "sk-isolated-pasteboard-11112222")
+        XCTAssertTrue(driver.availableTypes.contains(.string))
+        XCTAssertTrue(driver.availableTypes.contains(ClipboardGuard.transientType))
+        XCTAssertTrue(driver.availableTypes.contains(ClipboardGuard.concealedType))
+
+        let clearedCount = driver.clearContents()
+        XCTAssertGreaterThan(clearedCount, writtenCount)
+        XCTAssertNil(driver.readString())
+    }
+
+    func testScreenLockObserverWipesOwnedClipboardAndHidesRevealedSecretOnSessionResign() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let driver = InMemoryPasteboardDriver()
+        let clipboardGuard = ClipboardGuard(driver: driver, clearAfterSeconds: 30)
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: clipboardGuard,
+            revealTTLSeconds: 30
+        )
+        defer { model.stopObserving() }
+
+        var poolID: PoolID?
+        var keyID: KeyID?
+        let ok = await model.run { vault in
+            let pool = try await vault.createPool(
+                CreatePoolInput(slug: try PoolSlug("lock-wipe"), displayName: "Lock Wipe", accessPolicy: .autoApprove)
+            )
+            poolID = pool.id
+            let slot = try await vault.addKey(
+                poolID: pool.id,
+                label: "Primary",
+                secret: try SecretMaterial("sk-lock-wipe-111122223333")
+            )
+            keyID = slot.id
+        }
+        XCTAssertTrue(ok)
+
+        let targetPoolID = try XCTUnwrap(poolID)
+        let targetKeyID = try XCTUnwrap(keyID)
+        await model.copySecret(poolID: targetPoolID, keyID: targetKeyID)
+        await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertEqual(driver.readString(), "sk-lock-wipe-111122223333")
+        XCTAssertNotNil(model.revealedSecret)
+
+        let workspaceCenter = NotificationCenter()
+        let lockObserver = vault.makeScreenLockObserver(
+            observeDistributedScreenLock: false,
+            onLock: { [weak model] in
+                AppRuntime.performOnMainRunLoop {
+                    model?.clipboardGuard.clearNowIfOwned()
+                    model?.hideRevealedSecret()
+                }
+            }
+        )
+        lockObserver.observe(
+            center: workspaceCenter,
+            notificationNames: [NSWorkspace.sessionDidResignActiveNotification]
+        )
+        defer { lockObserver.stop() }
+
+        workspaceCenter.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline && (driver.readString() != nil || model.revealedSecret != nil) {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertNil(driver.readString())
+        XCTAssertNil(model.revealedSecret)
+    }
+
+    func testBackupSheetWhitespacePassphraseAndReplaceAllConfirmation() throws {
+        if case .invalid(let emptyMsg) = BackupSheet.validatePassphrase("   \t\n  ") {
+            XCTAssertEqual(emptyMsg, "Passphrase cannot be empty.")
+        } else {
+            XCTFail("Expected whitespace-only passphrase rejection")
+        }
+
+        if case .invalid(let nullMsg) = BackupSheet.validatePassphrase("bad\0passphrase") {
+            XCTAssertEqual(nullMsg, VaultAppModel.formatValidationError(.secretContainsNullByte))
+        } else {
+            XCTFail("Expected null-byte passphrase rejection")
+        }
+
+        if case .valid(let material) = BackupSheet.validatePassphrase("valid-passphrase-123") {
+            XCTAssertEqual(material.exposeUTF8(), "valid-passphrase-123")
+        } else {
+            XCTFail("Expected valid passphrase acceptance")
+        }
+
+        XCTAssertTrue(BackupSheet.requiresDestructiveConfirmation(mode: .restore, restoreMode: .replaceAll))
+        XCTAssertFalse(BackupSheet.requiresDestructiveConfirmation(mode: .restore, restoreMode: .merge))
+        XCTAssertFalse(BackupSheet.requiresDestructiveConfirmation(mode: .export, restoreMode: .replaceAll))
+
+        let message = BackupSheet.replaceAllConfirmationMessage(poolCount: 2, keyCount: 5)
+        XCTAssertTrue(message.contains("2 existing pools"))
+        XCTAssertTrue(message.contains("5 stored keys"))
+    }
+
+    func testAppRuntimeFailedBootReleasesLockAndRetryBootRecovers() async throws {
+        let runID = UUID().uuidString.lowercased()
+        let tempDir = URL(fileURLWithPath: "/tmp/sv-retry-\(runID.prefix(8))", isDirectory: true)
+        let socketPath = tempDir.appendingPathComponent("run/v.sock").path
+        let serviceName = "com.choguun.osx-secret-vault-mcp.retry.\(runID)"
+        defer {
+            try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let corruptStateURL = tempDir.appendingPathComponent("vault-state.json")
+        try Data("{corrupt-json".utf8).write(to: corruptStateURL)
+
+        let options = LaunchOptions(
+            appSupportDirectory: tempDir,
+            keychainService: serviceName,
+            socketPath: socketPath,
+            background: true
+        )
+        let runtime = AppRuntime(options: options)
+        runtime.startIfNeeded()
+
+        let failDeadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < failDeadline && runtime.startupError == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(runtime.startupError)
+        XCTAssertNil(runtime.appModel)
+
+        let paths = try VaultPaths.resolve(appSupportDirectory: tempDir, prepareDirectories: false)
+        let probeGuard = try SingleInstanceGuard.acquire(paths: paths)
+        XCTAssertNotNil(probeGuard, "Failed performBoot() must release SingleInstanceGuard")
+        probeGuard?.release()
+
+        try FileManager.default.removeItem(at: corruptStateURL)
+        runtime.retryBoot()
+
+        let recoverDeadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < recoverDeadline && runtime.appModel == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNil(runtime.startupError)
+        XCTAssertNotNil(runtime.appModel)
+        await runtime.shutdown()
+    }
+
+    func testLaunchOptionsDetectsLoginItemAppleEvent() {
+        let loginEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        loginEvent.setParam(
+            NSAppleEventDescriptor(enumCode: DescType(keyAELaunchedAsLogInItem)),
+            forKeyword: AEKeyword(keyAEPropData)
+        )
+        XCTAssertTrue(LaunchOptions.isLaunchedAsLoginItem(event: loginEvent))
+
+        let normalEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEOpenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(event: normalEvent))
+
+        let wrongClassEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(0x58585858),
+            eventID: AEEventID(kAEOpenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        wrongClassEvent.setParam(
+            NSAppleEventDescriptor(enumCode: DescType(keyAELaunchedAsLogInItem)),
+            forKeyword: AEKeyword(keyAEPropData)
+        )
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(event: wrongClassEvent))
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(event: nil))
+
+        let parsed = LaunchOptions.parse(arguments: [], environment: [:], launchedAsLoginItem: true)
+        XCTAssertTrue(parsed.background)
+    }
+
+    func testFormatErrorUsesHumanReadableKeychainStatusDescriptions() {
+        let locked = VaultAppModel.formatError(.keychainError(status: -25308, operation: "SecItemCopyMatching"))
+        XCTAssertTrue(locked.contains("Login Keychain is locked"))
+        XCTAssertTrue(locked.contains("SecItemCopyMatching"))
+
+        let canceled = VaultAppModel.formatError(.keychainError(status: -128, operation: "SecItemAdd"))
+        XCTAssertTrue(canceled.lowercased().contains("canceled"))
+    }
+
+    func testIsModalOrApprovalActiveReflectsAllModalAndApprovalStates() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let coordinator = ApprovalCoordinator(promptTimeoutSeconds: 30, isTouchIDSimulated: true)
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver()),
+            approvalCoordinator: coordinator
+        )
+        defer { model.stopObserving() }
+
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.isPresentingCreatePool = true
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.isPresentingCreatePool = false
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.activeBackupSheet = .export
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.activeBackupSheet = .restore
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.activeBackupSheet = nil
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.pendingKeyReplacement = KeyReplacementTarget(poolID: PoolID(), keyID: KeyID())
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.pendingKeyReplacement = nil
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.setChildModalActive("poolDetail.editPool", isActive: false)
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.setChildModalActive("poolDetail.editPool", isActive: true)
+        model.setChildModalActive("poolDetail.editPool", isActive: true)
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.setChildModalActive("poolDetail.editPool", isActive: false)
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.setChildModalActive("poolDetail.addKey", isActive: true)
+        model.setChildModalActive("reconciliationBanner.confirmOrphanCleanup", isActive: true)
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.setChildModalActive("poolDetail.addKey", isActive: false)
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.setChildModalActive("reconciliationBanner.confirmOrphanCleanup", isActive: false)
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        let peer = AgentPeer(
+            pid: 4242,
+            executablePath: "/usr/local/bin/codex",
+            displayName: "Codex",
+            viaSelfRelay: true,
+            uid: 501
+        )
+        let request = ApprovalConfirmationRequest(
+            poolID: PoolID(),
+            poolSlug: try PoolSlug("modal-guard"),
+            poolDisplayName: "Modal Guard",
+            policy: .requireApprovalEachTime,
+            peer: peer,
+            operationDescription: "Fetch active secret",
+            requestedAt: Date()
+        )
+        let confirmTask = Task {
+            await coordinator.requestConfirmation(request)
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline && coordinator.activePrompt == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(coordinator.activePrompt)
+        XCTAssertTrue(model.isModalOrApprovalActive)
+
+        XCTAssertTrue(coordinator.resolveActive(with: .deny(.userRejected)))
+        let decision = await confirmTask.value
+        XCTAssertEqual(decision, .deny(.userRejected))
+        XCTAssertNil(coordinator.activePrompt)
+        XCTAssertFalse(model.isModalOrApprovalActive)
+    }
+
+    func testMCPBridgeHealthCheckAndInstallLocationWarning() async throws {
+        XCTAssertNotNil(VaultAppModel.installLocationWarning(bundlePath: "/Volumes/Secret Vault/SecretVault.app"))
+        XCTAssertNotNil(
+            VaultAppModel.installLocationWarning(
+                bundlePath: "/private/var/folders/ab/cd/T/AppTranslocation/12345678/d/SecretVault.app"
+            )
+        )
+        XCTAssertNotNil(VaultAppModel.installLocationWarning(bundlePath: "/Users/dev/repo/.build/SecretVault.app"))
+        XCTAssertNil(VaultAppModel.installLocationWarning(bundlePath: "/Applications/SecretVault.app"))
+
+        let productsDir = Bundle(for: type(of: self)).bundleURL.deletingLastPathComponent()
+        let directBridge = productsDir.appendingPathComponent("secret-vault-mcp")
+        let parentBridge = productsDir.deletingLastPathComponent().appendingPathComponent("secret-vault-mcp")
+        let resolvedBridgeURL: URL
+        if FileManager.default.isExecutableFile(atPath: directBridge.path) {
+            resolvedBridgeURL = directBridge
+        } else if FileManager.default.isExecutableFile(atPath: parentBridge.path) {
+            resolvedBridgeURL = parentBridge
+        } else {
+            throw XCTSkip("secret-vault-mcp binary not found adjacent to test bundle")
+        }
+
+        let shortID = String(UUID().uuidString.lowercased().prefix(8))
+        let tempDir = URL(fileURLWithPath: "/tmp/sv-hc-\(shortID)", isDirectory: true)
+        let serviceName = "com.choguun.osx-secret-vault-mcp.hc.\(shortID)"
+        defer {
+            try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let vault = try await Vault.live(
+            appSupportDirectory: tempDir,
+            keychainService: serviceName,
+            biometricEnabled: false
+        )
+        let socketPath = try AbsoluteFilePath(tempDir.appendingPathComponent("run/v.sock").path)
+        let bridgePath = try AbsoluteFilePath(resolvedBridgeURL.path)
+        let host = MCPServerHost(
+            vault: vault,
+            socketPath: socketPath,
+            expectedBridgeExecutablePath: bridgePath
+        )
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let model = VaultAppModel(
+            vault: vault,
+            mcpHost: host,
+            bridgePath: bridgePath,
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver())
+        )
+        defer { model.stopObserving() }
+
+        await model.refreshFromVault()
+        await model.testMCPBridge()
+
+        if case .succeeded(let toolCount, let elapsedMs) = model.bridgeHealthCheck {
+            XCTAssertEqual(toolCount, 4)
+            XCTAssertGreaterThanOrEqual(elapsedMs, 1)
+        } else {
+            XCTFail("Expected bridgeHealthCheck .succeeded, got \(model.bridgeHealthCheck)")
+        }
+
+        await host.stop()
+        await model.refreshFromVault()
+        await model.testMCPBridge()
+        if case .failed = model.bridgeHealthCheck {
+        } else {
+            XCTFail("Expected bridgeHealthCheck .failed when host stopped, got \(model.bridgeHealthCheck)")
+        }
+    }
+
+    func testMCPBridgeCancellationRecoveryAndConcurrentDeduplication() async throws {
+        let shortID = String(UUID().uuidString.lowercased().prefix(8))
+        let tempDir = URL(fileURLWithPath: "/tmp/sv-hcc-\(shortID)", isDirectory: true)
+        let serviceName = "com.choguun.osx-secret-vault-mcp.hcc.\(shortID)"
+        defer {
+            try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let countFile = tempDir.appendingPathComponent("calls.log")
+        let fakeBridgeURL = tempDir.appendingPathComponent("fake-bridge.sh")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "--warmup" ]; then exit 0; fi
+        printf 'call\\n' >> '\(countFile.path)'
+        /bin/sleep 0.12
+        printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}'
+        printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"}]}}'
+        """
+        try Data(script.utf8).write(to: fakeBridgeURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBridgeURL.path)
+        let warmup = Process()
+        warmup.executableURL = fakeBridgeURL
+        warmup.arguments = ["--warmup"]
+        try warmup.run()
+        warmup.waitUntilExit()
+
+        let vault = try await Vault.live(
+            appSupportDirectory: tempDir,
+            keychainService: serviceName,
+            biometricEnabled: false
+        )
+        let socketPath = try AbsoluteFilePath(tempDir.appendingPathComponent("run/v.sock").path)
+        let bridgePath = try AbsoluteFilePath(fakeBridgeURL.path)
+        let host = MCPServerHost(
+            vault: vault,
+            socketPath: socketPath,
+            expectedBridgeExecutablePath: bridgePath
+        )
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let model = VaultAppModel(
+            vault: vault,
+            mcpHost: host,
+            bridgePath: bridgePath,
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver())
+        )
+        defer { model.stopObserving() }
+        await model.refreshFromVault()
+
+        let cancelledTask = Task {
+            await model.testMCPBridge(timeoutSeconds: 1.0)
+        }
+        let runningDeadline = ContinuousClock.now + .seconds(1)
+        while ContinuousClock.now < runningDeadline && model.bridgeHealthCheck != .running {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.bridgeHealthCheck, .running)
+        cancelledTask.cancel()
+        await cancelledTask.value
+        XCTAssertEqual(model.bridgeHealthCheck, .idle)
+
+        try? FileManager.default.removeItem(at: countFile)
+
+        let primaryTask = Task {
+            await model.testMCPBridge(timeoutSeconds: 1.0)
+        }
+        let dedupDeadline = ContinuousClock.now + .seconds(1)
+        while ContinuousClock.now < dedupDeadline && model.bridgeHealthCheck != .running {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.bridgeHealthCheck, .running)
+
+        await model.testMCPBridge(timeoutSeconds: 1.0)
+        XCTAssertEqual(model.bridgeHealthCheck, .running)
+
+        await primaryTask.value
+        if case .succeeded(let toolCount, let elapsedMs) = model.bridgeHealthCheck {
+            XCTAssertEqual(toolCount, 4)
+            XCTAssertGreaterThanOrEqual(elapsedMs, 1)
+        } else {
+            XCTFail("Expected .succeeded after recovery and deduplication, got \(model.bridgeHealthCheck)")
+        }
+
+        let callLog = try String(contentsOf: countFile, encoding: .utf8)
+        let callLines = callLog.split(separator: "\n")
+        XCTAssertEqual(callLines.count, 1)
+    }
+
+    func testMCPBridgeEscalatesToSIGKILLWhenBridgeIgnoresSIGTERM() async throws {
+        let shortID = String(UUID().uuidString.lowercased().prefix(8))
+        let tempDir = URL(fileURLWithPath: "/tmp/sv-hck-\(shortID)", isDirectory: true)
+        let serviceName = "com.choguun.osx-secret-vault-mcp.hck.\(shortID)"
+        defer {
+            try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let termMarker = tempDir.appendingPathComponent("term.log")
+        let pidFile = tempDir.appendingPathComponent("bridge.pid")
+        let stubBridgeURL = tempDir.appendingPathComponent("ignore-term-bridge.sh")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "--warmup" ]; then exit 0; fi
+        trap 'printf "term\\n" >> "\(termMarker.path)"' TERM
+        printf '%d\\n' "$$" > "\(pidFile.path)"
+        while :; do
+            /bin/sleep 0.02
+        done
+        """
+        try Data(script.utf8).write(to: stubBridgeURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubBridgeURL.path)
+        let warmup = Process()
+        warmup.executableURL = stubBridgeURL
+        warmup.arguments = ["--warmup"]
+        try warmup.run()
+        warmup.waitUntilExit()
+
+        let vault = try await Vault.live(
+            appSupportDirectory: tempDir,
+            keychainService: serviceName,
+            biometricEnabled: false
+        )
+        let socketPath = try AbsoluteFilePath(tempDir.appendingPathComponent("run/v.sock").path)
+        let bridgePath = try AbsoluteFilePath(stubBridgeURL.path)
+        let host = MCPServerHost(
+            vault: vault,
+            socketPath: socketPath,
+            expectedBridgeExecutablePath: bridgePath
+        )
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let model = VaultAppModel(
+            vault: vault,
+            mcpHost: host,
+            bridgePath: bridgePath,
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver())
+        )
+        defer { model.stopObserving() }
+        await model.refreshFromVault()
+
+        let start = ContinuousClock.now
+        await model.testMCPBridge(timeoutSeconds: 0.4)
+        let elapsed = ContinuousClock.now - start
+
+        if case .failed(let message) = model.bridgeHealthCheck {
+            XCTAssertTrue(message.contains("timed out"), "Unexpected failure message: \(message)")
+        } else {
+            XCTFail("Expected timed out .failed state, got \(model.bridgeHealthCheck)")
+        }
+        XCTAssertLessThan(elapsed, .seconds(4))
+
+        let termContents = try String(contentsOf: termMarker, encoding: .utf8)
+        XCTAssertTrue(termContents.contains("term"))
+
+        let pidString = try String(contentsOf: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = try XCTUnwrap(pid_t(pidString))
+        XCTAssertEqual(Darwin.kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+    }
+
     func testLaunchOptionsParsesKnownFlagsAndIgnoresLaunchServicesFlags() {
         let parsed = LaunchOptions.parse(
             arguments: [

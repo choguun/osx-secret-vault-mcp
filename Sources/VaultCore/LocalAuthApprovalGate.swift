@@ -238,6 +238,7 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         private var continuation: CheckedContinuation<PromptOutcome, Never>?
         private var workerTask: Task<Void, Never>?
         private var timeoutTask: Task<Void, Never>?
+        private var waiters: Set<UUID> = []
 
         init(
             id: UUID,
@@ -261,17 +262,6 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             lock.lock()
             defer { lock.unlock() }
             return outcome != nil
-        }
-
-        var canCoalesce: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            switch outcome {
-            case nil, .approved(grantSession: true):
-                return true
-            case .approved(grantSession: false), .denied:
-                return false
-            }
         }
 
         func start(
@@ -380,42 +370,135 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             }
         }
 
-        func resolve(with newOutcome: PromptOutcome) {
-            let cont: CheckedContinuation<PromptOutcome, Never>?
+        private struct ResolutionEffects {
+            let continuation: CheckedContinuation<PromptOutcome, Never>?
             let worker: Task<Void, Never>?
             let timer: Task<Void, Never>?
             let shouldEmitFinished: Bool
+            let outcome: PromptOutcome
+        }
 
+        func resolve(with newOutcome: PromptOutcome) {
             lock.lock()
+            let effects = resolveLocked(with: newOutcome)
+            lock.unlock()
+            completeResolution(effects)
+        }
+
+        private func resolveLocked(with newOutcome: PromptOutcome) -> ResolutionEffects? {
             if self.outcome != nil {
-                lock.unlock()
-                return
+                return nil
             }
             self.outcome = newOutcome
-            cont = self.continuation
+            let cont = self.continuation
             self.continuation = nil
-            worker = self.workerTask
+            let worker = self.workerTask
             self.workerTask = nil
-            timer = self.timeoutTask
+            let timer = self.timeoutTask
             self.timeoutTask = nil
+            let shouldEmitFinished: Bool
             if !self.didEmitFinished {
                 self.didEmitFinished = true
                 shouldEmitFinished = true
             } else {
                 shouldEmitFinished = false
             }
-            lock.unlock()
+            return ResolutionEffects(
+                continuation: cont,
+                worker: worker,
+                timer: timer,
+                shouldEmitFinished: shouldEmitFinished,
+                outcome: newOutcome
+            )
+        }
 
-            worker?.cancel()
-            timer?.cancel()
-            if shouldEmitFinished {
+        private func completeResolution(_ effects: ResolutionEffects?) {
+            guard let effects else { return }
+            effects.worker?.cancel()
+            effects.timer?.cancel()
+            if effects.shouldEmitFinished {
                 onEvent(.promptFinished(id: id))
             }
-            cont?.resume(returning: newOutcome)
+            effects.continuation?.resume(returning: effects.outcome)
+        }
+
+        func addWaiter() -> UUID {
+            let waiterID = UUID()
+            lock.lock()
+            waiters.insert(waiterID)
+            lock.unlock()
+            return waiterID
+        }
+
+        func addWaiterIfCoalescable() -> UUID? {
+            let waiterID = UUID()
+            lock.lock()
+            let allowed: Bool
+            switch outcome {
+            case nil, .approved(grantSession: true):
+                allowed = true
+            case .approved(grantSession: false), .denied:
+                allowed = false
+            }
+            if allowed {
+                waiters.insert(waiterID)
+            }
+            lock.unlock()
+            return allowed ? waiterID : nil
+        }
+
+        func removeWaiter(_ waiterID: UUID) {
+            lock.lock()
+            waiters.remove(waiterID)
+            let effects: ResolutionEffects?
+            if waiters.isEmpty && outcome == nil {
+                effects = resolveLocked(with: .denied(.userRejected))
+            } else {
+                effects = nil
+            }
+            lock.unlock()
+            completeResolution(effects)
         }
 
         func cancelSuperseded() {
             resolve(with: .denied(.userRejected))
+        }
+    }
+
+    private final class WaiterState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<ApprovalDecision, Never>?
+        private var resolvedDecision: ApprovalDecision?
+
+        func wait() async -> ApprovalDecision {
+            await withCheckedContinuation { continuation in
+                let existing: ApprovalDecision?
+                lock.lock()
+                if let resolved = resolvedDecision {
+                    existing = resolved
+                } else {
+                    self.continuation = continuation
+                    existing = nil
+                }
+                lock.unlock()
+                if let existing {
+                    continuation.resume(returning: existing)
+                }
+            }
+        }
+
+        func resolve(_ decision: ApprovalDecision) -> Bool {
+            lock.lock()
+            guard resolvedDecision == nil else {
+                lock.unlock()
+                return false
+            }
+            resolvedDecision = decision
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: decision)
+            return true
         }
     }
 
@@ -471,6 +554,9 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         }
 
         while true {
+            if Task.isCancelled {
+                return .denied(.userRejected)
+            }
             let now = clock.now()
             pruneExpiredSessions(at: now)
 
@@ -495,10 +581,17 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             if let coalesceKey,
                let inFlightID = coalescedSessionPrompts[coalesceKey],
                let inFlight = activePrompts[inFlightID],
-               inFlight.controller.canCoalesce,
                inFlight.controller.policy == request.policy,
-               inFlight.controller.generation == generationSnapshot {
-                let coalescedDecision = await inFlight.decisionTask.value
+               inFlight.controller.generation == generationSnapshot,
+               let waiterID = inFlight.controller.addWaiterIfCoalescable() {
+                let coalescedDecision = await awaitDecision(
+                    controller: inFlight.controller,
+                    decisionTask: inFlight.decisionTask,
+                    waiterID: waiterID
+                )
+                if Task.isCancelled {
+                    return .denied(.userRejected)
+                }
                 if case .approvedByUser(session: nil) = coalescedDecision {
                     continue
                 }
@@ -548,6 +641,7 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
                 generation: generationSnapshot,
                 onEvent: eventHandler
             )
+            let waiterID = controller.addWaiter()
 
             let decisionTask = Task.detached(priority: .userInitiated) { [weak self] () -> ApprovalDecision in
                 let outcome = await controller.waitForOutcome()
@@ -578,7 +672,34 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
                 confirmHandler: confirm
             )
 
-            return await decisionTask.value
+            return await awaitDecision(
+                controller: controller,
+                decisionTask: decisionTask,
+                waiterID: waiterID
+            )
+        }
+    }
+
+    private nonisolated func awaitDecision(
+        controller: PromptController,
+        decisionTask: Task<ApprovalDecision, Never>,
+        waiterID: UUID
+    ) async -> ApprovalDecision {
+        let waiter = WaiterState()
+        let bridgeTask = Task.detached(priority: .userInitiated) {
+            let decision = await decisionTask.value
+            _ = waiter.resolve(decision)
+        }
+        return await withTaskCancellationHandler {
+            let decision = await waiter.wait()
+            bridgeTask.cancel()
+            return decision
+        } onCancel: {
+            let didCancel = waiter.resolve(.denied(.userRejected))
+            bridgeTask.cancel()
+            if didCancel {
+                controller.removeWaiter(waiterID)
+            }
         }
     }
 

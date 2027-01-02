@@ -156,6 +156,22 @@ internal final class LoginKeychainStore: KeychainStore {
         return ids
     }
 
+    internal static func describeStatus(_ status: Int32) -> String {
+        switch status {
+        case errSecInteractionNotAllowed:
+            return "Login Keychain is locked or non-interactive. Unlock your Login Keychain in Keychain Access and retry."
+        case errSecUserCanceled:
+            return "Keychain access was canceled by the user."
+        case errSecAuthFailed:
+            return "Keychain authentication failed. Verify your Login Keychain password and retry."
+        default:
+            if let message = SecCopyErrorMessageString(status, nil) as String?, !message.isEmpty {
+                return "\(message) (OSStatus \(status))"
+            }
+            return "OSStatus \(status)"
+        }
+    }
+
     internal func deleteAllForService() throws(KeychainStoreError) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

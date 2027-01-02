@@ -1,9 +1,34 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 import VaultCore
 import VaultDomain
 import VaultMCP
+
+public enum BridgeHealthCheckState: Equatable, Sendable {
+    case idle
+    case running
+    case succeeded(toolCount: Int, elapsedMilliseconds: Int)
+    case failed(String)
+}
+
+private final class LockedDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ value: Data) {
+        lock.lock()
+        data = value
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+}
 
 public enum SidebarSection: Hashable, Sendable {
     case pool(PoolID)
@@ -120,9 +145,30 @@ public final class VaultAppModel {
     public private(set) var displayNow: Date
     public private(set) var isCooldownTickerRunning = false
     public private(set) var loginItemStatus: LoginItemStatus
+    public private(set) var bridgeHealthCheck: BridgeHealthCheckState = .idle
 
     public var isBusy: Bool {
         busyCount > 0
+    }
+
+    public var isModalOrApprovalActive: Bool {
+        approvalCoordinator.activePrompt != nil
+            || isPresentingCreatePool
+            || activeBackupSheet != nil
+            || pendingKeyReplacement != nil
+            || !activeChildModals.isEmpty
+    }
+
+    public func setChildModalActive(_ identifier: String, isActive: Bool) {
+        if isActive {
+            if !activeChildModals.contains(identifier) {
+                activeChildModals.insert(identifier)
+            }
+        } else {
+            if activeChildModals.contains(identifier) {
+                activeChildModals.remove(identifier)
+            }
+        }
     }
 
     public var selectedSection: SidebarSection?
@@ -130,6 +176,8 @@ public final class VaultAppModel {
     public var auditActionFilter: AuditAction?
     public var selectedSnippetClient: MCPClientKind = .claudeCode
     public var pendingKeyReplacement: KeyReplacementTarget?
+    public var isPresentingCreatePool = false
+    public var activeBackupSheet: BackupSheetMode?
 
     public let approvalCoordinator: ApprovalCoordinator
     public let bridgePath: AbsoluteFilePath
@@ -145,6 +193,7 @@ public final class VaultAppModel {
     private let clock: @Sendable () -> Date
 
     private var busyCount = 0
+    private var activeChildModals: Set<String> = []
     private var revealGeneration: UInt64 = 0
     private var cooldownTickerGeneration: UInt64 = 0
     private var sessionExpiryGeneration: UInt64 = 0
@@ -575,6 +624,189 @@ public final class VaultAppModel {
         loginItemManager.openSystemSettings()
     }
 
+    public func testMCPBridge(timeoutSeconds: TimeInterval = 5) async {
+        guard bridgeHealthCheck != .running else { return }
+        guard !Task.isCancelled else { return }
+        guard case .running(let socketPath) = mcpStatus.state else {
+            bridgeHealthCheck = .failed("MCP server is not listening.")
+            return
+        }
+        let bridgeFileURL = bridgePath.fileURL
+        let bridgeRawPath = bridgePath.rawValue
+        guard FileManager.default.isExecutableFile(atPath: bridgeRawPath) else {
+            bridgeHealthCheck = .failed("Bridge executable not found at \(bridgeRawPath).")
+            return
+        }
+
+        bridgeHealthCheck = .running
+        defer {
+            if bridgeHealthCheck == .running {
+                bridgeHealthCheck = .idle
+            }
+        }
+        let socketRawPath = socketPath.rawValue
+        let effectiveTimeout = max(0.05, timeoutSeconds)
+        let terminateGrace = min(0.5, effectiveTimeout)
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.runBridgeHealthCheck(
+                bridgeURL: bridgeFileURL,
+                socketPath: socketRawPath,
+                timeoutSeconds: effectiveTimeout,
+                terminateGraceSeconds: terminateGrace
+            )
+        }.value
+        if Task.isCancelled {
+            if bridgeHealthCheck == .running {
+                bridgeHealthCheck = .idle
+            }
+            return
+        }
+        bridgeHealthCheck = result
+    }
+
+    public nonisolated static func installLocationWarning(
+        bundlePath: String = Bundle.main.bundleURL.path
+    ) -> String? {
+        if bundlePath.hasPrefix("/Volumes/") {
+            return "Secret Vault is running from a mounted disk image (/Volumes). Copy SecretVault.app to /Applications before copying MCP client config paths or enabling Launch at Login."
+        }
+        if bundlePath.contains("/AppTranslocation/") {
+            return "Secret Vault is running from a quarantined App Translocation path. Move SecretVault.app into /Applications before copying MCP client config paths or enabling Launch at Login."
+        }
+        if bundlePath.contains("/.build/") {
+            return "Secret Vault is running from a build directory (/.build). Install SecretVault.app into /Applications before copying MCP client config paths or enabling Launch at Login."
+        }
+        return nil
+    }
+
+    internal nonisolated static func runBridgeHealthCheck(
+        bridgeURL: URL,
+        socketPath: String,
+        timeoutSeconds: TimeInterval = 5,
+        terminateGraceSeconds: TimeInterval = 0.5
+    ) -> BridgeHealthCheckState {
+        let effectiveTimeout = max(0.05, timeoutSeconds)
+        let effectiveGrace = max(0.05, terminateGraceSeconds)
+        let start = ContinuousClock.now
+        let process = Process()
+        process.executableURL = bridgeURL
+        process.arguments = ["--socket", socketPath, "--no-autolaunch"]
+
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardInput = stdinPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exited.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return .failed("Failed to launch bridge: \(error.localizedDescription)")
+        }
+
+        let probePayload = Data((
+            #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"secret-vault-ui-check","version":"0.1.0"}}}"#
+            + "\n"
+            + #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+            + "\n"
+        ).utf8)
+
+        let stdoutBox = LockedDataBox()
+        let stderrBox = LockedDataBox()
+        let ioGroup = DispatchGroup()
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                try? stdinPipe.fileHandleForWriting.close()
+                ioGroup.leave()
+            }
+            try? stdinPipe.fileHandleForWriting.write(contentsOf: probePayload)
+        }
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { ioGroup.leave() }
+            stdoutBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+        }
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { ioGroup.leave() }
+            stderrBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+        }
+
+        if exited.wait(timeout: .now() + effectiveTimeout) == .timedOut {
+            process.terminate()
+            if exited.wait(timeout: .now() + effectiveGrace) == .timedOut, process.isRunning {
+                let pid = process.processIdentifier
+                if pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                    _ = exited.wait(timeout: .now() + effectiveGrace)
+                }
+            }
+            let timeoutDescription = effectiveTimeout.rounded() == effectiveTimeout
+                ? "\(Int(effectiveTimeout))s"
+                : "\(effectiveTimeout)s"
+            return .failed("Bridge timed out after \(timeoutDescription).")
+        }
+
+        _ = ioGroup.wait(timeout: .now() + .seconds(1))
+
+        let elapsed = ContinuousClock.now - start
+        let components = elapsed.components
+        let elapsedMs = max(1, Int(components.seconds * 1_000 + components.attoseconds / 1_000_000_000_000_000))
+
+        guard process.terminationStatus == 0 else {
+            let errText = String(decoding: stderrBox.get(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if errText.isEmpty {
+                return .failed("Bridge exited with status \(process.terminationStatus).")
+            }
+            return .failed(errText)
+        }
+
+        let lines = String(decoding: stdoutBox.get(), as: UTF8.self)
+            .split(separator: "\n")
+            .map(String.init)
+        guard lines.count >= 2 else {
+            return .failed("Bridge returned incomplete response (\(lines.count) lines).")
+        }
+
+        var initOK = false
+        var toolCount: Int?
+        for line in lines {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else {
+                return .failed("Bridge returned invalid JSON.")
+            }
+            if let errorObj = object["error"] as? [String: Any] {
+                let message = errorObj["message"] as? String ?? "JSON-RPC error"
+                return .failed(message)
+            }
+            guard let idNum = object["id"] as? Int,
+                  let resultObj = object["result"] as? [String: Any]
+            else {
+                continue
+            }
+            if idNum == 1 {
+                initOK = true
+            } else if idNum == 2, let tools = resultObj["tools"] as? [Any] {
+                toolCount = tools.count
+            }
+        }
+
+        guard initOK, let toolCount else {
+            return .failed("Bridge handshake succeeded without a valid tools/list response.")
+        }
+        return .succeeded(toolCount: toolCount, elapsedMilliseconds: elapsedMs)
+    }
+
     public func clearStatusMessage() {
         statusMessageTask?.cancel()
         statusMessageTask = nil
@@ -801,7 +1033,7 @@ public final class VaultAppModel {
         case .keychainMissingSecret:
             return "The secret value is missing from the macOS Login Keychain. Replace the key secret to restore it."
         case .keychainError(let status, let operation):
-            return "macOS Keychain \(operation) failed (OSStatus \(status))."
+            return "macOS Keychain \(operation) failed: \(Vault.describeKeychainStatus(status))"
         case .staleSnapshotSchema(let found, let supported):
             return "Vault metadata schema v\(found) is newer than supported v\(supported)."
         case .storageError(let detail):

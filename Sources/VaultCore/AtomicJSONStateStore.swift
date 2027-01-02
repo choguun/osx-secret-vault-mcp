@@ -133,8 +133,53 @@ internal final class AtomicJSONStateStore: StateFileStore {
         } catch {
             throw .storageError("Failed to encode vault state: \(error.localizedDescription)")
         }
+        try backupExistingStateIfPresent()
         do {
             try AtomicFileWriter.write(data, to: filePath, mode: 0o600)
+        } catch {
+            throw error.asVaultError()
+        }
+    }
+
+    private func backupExistingStateIfPresent() throws(VaultError) {
+        let path = filePath.rawValue
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let err = errno
+            if err == ENOENT {
+                return
+            }
+            if err == ELOOP {
+                throw .storageError("Refusing symlink state file at \(path)")
+            }
+            throw .storageError("Failed to open existing state file \(path) for backup: \(String(cString: strerror(err))) (errno \(err))")
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let err = errno
+            throw .storageError("fstat failed on existing state file \(path): \(String(cString: strerror(err))) (errno \(err))")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw .storageError("State file is not a regular file: \(path)")
+        }
+
+        let existingBytes: Data
+        do {
+            existingBytes = try AtomicFileWriter.readAll(from: fd, path: path)
+        } catch {
+            throw error.asVaultError()
+        }
+
+        let backupPath: AbsoluteFilePath
+        do {
+            backupPath = try AbsoluteFilePath(path + ".bak")
+        } catch {
+            throw .validation(error)
+        }
+        do {
+            try AtomicFileWriter.write(existingBytes, to: backupPath, mode: 0o600)
         } catch {
             throw error.asVaultError()
         }

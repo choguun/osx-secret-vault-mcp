@@ -110,6 +110,7 @@ public struct MenuBarPopoverView: View {
                 Circle()
                     .fill(readinessColor(for: readiness))
                     .frame(width: 9, height: 9)
+                    .accessibilityLabel(readinessAccessibilityLabel(for: readiness))
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -142,6 +143,7 @@ public struct MenuBarPopoverView: View {
                     .controlSize(.small)
                     .disabled(model.isBusy || eligibleCount < 2)
                     .help("Rotate Active Key")
+                    .accessibilityLabel("Rotate active key for \(pool.displayName)")
 
                     Button {
                         guard let activeSlot else { return }
@@ -155,6 +157,7 @@ public struct MenuBarPopoverView: View {
                     .controlSize(.small)
                     .disabled(model.isBusy || activeSlot == nil)
                     .help("Copy Active Key (Concealed)")
+                    .accessibilityLabel("Copy active key for \(pool.displayName)")
                 }
             }
         }

@@ -633,6 +633,9 @@ public actor MCPServerHost {
         }
 
         let err = errno
+        if err == ENOENT {
+            return
+        }
         if err == ECONNREFUSED {
             if unlink(socketPath.rawValue) != 0 && errno != ENOENT {
                 let unlinkErr = errno

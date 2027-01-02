@@ -166,6 +166,7 @@ public struct EnvTargetsSectionView: View {
             .controlSize(.small)
             .disabled(model.isBusy)
             .help("Remove Sync Target")
+            .accessibilityLabel("Remove sync target \(target.variableName.rawValue)")
         }
         .padding(10)
         .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8, style: .continuous))

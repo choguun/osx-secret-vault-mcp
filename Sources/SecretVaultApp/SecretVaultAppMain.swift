@@ -3,6 +3,7 @@ import Darwin
 import Dispatch
 import Foundation
 import Observation
+import os
 import SwiftUI
 import VaultCore
 import VaultDomain
@@ -56,9 +57,23 @@ internal struct LaunchOptions: Equatable, Sendable {
 #endif
     }
 
+    static func isLaunchedAsLoginItem(
+        event: NSAppleEventDescriptor? = NSAppleEventManager.shared().currentAppleEvent
+    ) -> Bool {
+        guard let event,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEOpenApplication)
+        else {
+            return false
+        }
+        return event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+            == DescType(keyAELaunchedAsLogInItem)
+    }
+
     static func parse(
         arguments: [String] = Array(CommandLine.arguments.dropFirst()),
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        launchedAsLoginItem: Bool = LaunchOptions.isLaunchedAsLoginItem()
     ) -> LaunchOptions {
         var options = LaunchOptions()
         if let envSupport = environment["SECRET_VAULT_APP_SUPPORT"], !envSupport.isEmpty {
@@ -70,7 +85,7 @@ internal struct LaunchOptions: Equatable, Sendable {
         if let envSocket = environment["SECRET_VAULT_SOCKET"], !envSocket.isEmpty {
             options.socketPath = envSocket
         }
-        if environment["SECRET_VAULT_BACKGROUND"] == "1" {
+        if environment["SECRET_VAULT_BACKGROUND"] == "1" || launchedAsLoginItem {
             options.background = true
         }
 
@@ -241,10 +256,19 @@ internal final class ReopenNotificationObserver: NSObject, @unchecked Sendable {
 @Observable
 internal final class AppRuntime {
     static let reopenWindowNotificationName = Notification.Name("com.choguun.osx-secret-vault-mcp.reopenWindow")
+    private static let startupLogger = Logger(
+        subsystem: "com.choguun.osx-secret-vault-mcp",
+        category: "startup"
+    )
 
     let options: LaunchOptions
     private(set) var appModel: VaultAppModel?
     private(set) var startupError: String?
+    private(set) var launchedAsLoginItem = false
+
+    var effectiveBackground: Bool {
+        options.background || launchedAsLoginItem
+    }
 
     private var instanceGuard: SingleInstanceGuard?
     private var reopenObserver: ReopenNotificationObserver?
@@ -260,6 +284,7 @@ internal final class AppRuntime {
     private var bootStarted = false
     private var shutdownStarted = false
     private var pendingOpenMainWindow = false
+    private var explicitWindowOpenRequested = false
 
     private weak var mainWindow: NSWindow?
     private var fallbackWindow: NSWindow?
@@ -267,6 +292,52 @@ internal final class AppRuntime {
 
     init(options: LaunchOptions) {
         self.options = options
+    }
+
+    func markLaunchedAsLoginItem() {
+        launchedAsLoginItem = true
+    }
+
+    func suppressAutoOpenedMainWindowIfNeeded() {
+        guard !explicitWindowOpenRequested,
+              approvalCoordinator?.activePrompt == nil
+        else {
+            return
+        }
+        if let window = existingMainWindow(), window.isVisible {
+            window.orderOut(nil)
+        }
+    }
+
+    func retryBoot() {
+        guard !shutdownStarted && bootTask == nil && appModel == nil else { return }
+        bootStarted = false
+        startupError = nil
+        startIfNeeded()
+    }
+
+    func openAppSupportFolder() {
+        let targetURL = resolvedAppSupportDirectoryURL()
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            NSWorkspace.shared.open(targetURL)
+        } else {
+            let parentURL = targetURL.deletingLastPathComponent()
+            if FileManager.default.fileExists(atPath: parentURL.path) {
+                NSWorkspace.shared.open(parentURL)
+            } else {
+                NSWorkspace.shared.open(targetURL)
+            }
+        }
+    }
+
+    func resolvedAppSupportDirectoryURL() -> URL {
+        if let resolved = try? VaultPaths.resolve(
+            appSupportDirectory: options.appSupportDirectory,
+            prepareDirectories: false
+        ) {
+            return resolved.appSupportDirectory
+        }
+        return (options.appSupportDirectory ?? VaultPaths.defaultAppSupportDirectory()).standardizedFileURL
     }
 
     func registerOpenWindowAction(_ action: @escaping () -> Void) {
@@ -337,6 +408,7 @@ internal final class AppRuntime {
 
     func openMainWindow() {
         guard !shutdownStarted else { return }
+        explicitWindowOpenRequested = true
         if NSApplication.shared.activationPolicy() != .regular {
             NSApplication.shared.setActivationPolicy(.regular)
         }
@@ -385,8 +457,14 @@ internal final class AppRuntime {
                 return created
             }
         }
-        guard let model = appModel else { return nil }
-        let hostingView = NSHostingView(rootView: MainVaultWindowView(model: model))
+        let hostingView: NSView
+        if let model = appModel {
+            hostingView = NSHostingView(rootView: MainVaultWindowView(model: model))
+        } else if startupError != nil {
+            hostingView = NSHostingView(rootView: MainWindowRootView(runtime: self))
+        } else {
+            return nil
+        }
         let window = NSWindow(
             contentRect: NSRect(x: 120, y: 120, width: 1060, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -402,7 +480,7 @@ internal final class AppRuntime {
         window.orderFrontRegardless()
         fallbackWindow = window
         mainWindow = window
-        model.attachMainWindow(window)
+        appModel?.attachMainWindow(window)
         return window
     }
 
@@ -443,6 +521,8 @@ internal final class AppRuntime {
         defer { bootTask = nil }
         guard !Task.isCancelled && !shutdownStarted else { return }
 
+        var createdGuard: SingleInstanceGuard?
+        var createdReopenObserver: ReopenNotificationObserver?
         var createdHost: MCPServerHost?
         var createdModel: VaultAppModel?
 #if DEBUG
@@ -459,7 +539,7 @@ internal final class AppRuntime {
             )
 
             guard let acquiredGuard = try SingleInstanceGuard.acquire(paths: paths) else {
-                if !options.background {
+                if !effectiveBackground {
                     DistributedNotificationCenter.default().postNotificationName(
                         Self.reopenWindowNotificationName,
                         object: paths.appSupportDirectory.path,
@@ -470,6 +550,7 @@ internal final class AppRuntime {
                 }
                 Darwin.exit(0)
             }
+            createdGuard = acquiredGuard
             self.instanceGuard = acquiredGuard
 
             let reopenObserver = ReopenNotificationObserver(
@@ -480,6 +561,7 @@ internal final class AppRuntime {
                     self?.openMainWindow()
                 }
             }
+            createdReopenObserver = reopenObserver
             self.reopenObserver = reopenObserver
 
             let bridgePath = try Self.resolveBridgePath()
@@ -528,12 +610,21 @@ internal final class AppRuntime {
             }
             self.vault = vault
 
-            let lockObserver = vault.makeScreenLockObserver(observeDistributedScreenLock: true)
+            let lockObserver = vault.makeScreenLockObserver(
+                observeDistributedScreenLock: true,
+                onLock: { [weak self] in
+                    AppRuntime.performOnMainRunLoop {
+                        self?.appModel?.clipboardGuard.clearNowIfOwned()
+                        self?.appModel?.hideRevealedSecret()
+                    }
+                }
+            )
             lockObserver.observe(
                 center: NSWorkspace.shared.notificationCenter,
                 notificationNames: [
                     NSWorkspace.screensDidSleepNotification,
                     NSWorkspace.willSleepNotification,
+                    NSWorkspace.sessionDidResignActiveNotification,
                 ]
             )
             createdScreenLockObserver = lockObserver
@@ -652,20 +743,42 @@ internal final class AppRuntime {
                 }
                 await host.stop()
             }
+            createdReopenObserver?.stop()
+            if self.reopenObserver === createdReopenObserver {
+                self.reopenObserver = nil
+            }
+            if let acquiredGuard = createdGuard {
+                if self.instanceGuard === acquiredGuard {
+                    self.instanceGuard = nil
+                }
+                acquiredGuard.release()
+            } else if let existingGuard = self.instanceGuard {
+                self.instanceGuard = nil
+                existingGuard.release()
+            }
+            self.vault = nil
             guard !Task.isCancelled && !shutdownStarted else { return }
 
+            let formattedError: String
             if let vaultError = error as? VaultError {
-                startupError = VaultAppModel.formatError(vaultError)
+                formattedError = VaultAppModel.formatError(vaultError)
             } else if let validationError = error as? ValidationError {
-                startupError = VaultAppModel.formatValidationError(validationError)
+                formattedError = VaultAppModel.formatValidationError(validationError)
             } else {
-                startupError = error.localizedDescription
+                formattedError = error.localizedDescription
+            }
+            startupError = formattedError
+            Self.startupLogger.error("Secret Vault startup failed: \(formattedError, privacy: .public)")
+            fputs("SecretVault startup failed: \(formattedError)\n", stderr)
+            if pendingOpenMainWindow {
+                pendingOpenMainWindow = false
+                openMainWindow()
             }
         }
     }
 
     private func activateExistingInstanceIfNeeded() {
-        guard !options.background,
+        guard !effectiveBackground,
               let bundleID = Bundle.main.bundleIdentifier
         else {
             return
@@ -744,13 +857,26 @@ internal final class SecretVaultAppDelegate: NSObject, NSApplicationDelegate {
     private var signalSources: [DispatchSourceSignal] = []
     private var isTerminating = false
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if let runtime, LaunchOptions.isLaunchedAsLoginItem() {
+            runtime.markLaunchedAsLoginItem()
+            if !runtime.options.isTestDriverActive {
+                NSApplication.shared.setActivationPolicy(.accessory)
+            }
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
         installTerminationSignals()
 
         if let runtime {
-            if runtime.options.background && !runtime.options.isTestDriverActive {
+            if LaunchOptions.isLaunchedAsLoginItem() {
+                runtime.markLaunchedAsLoginItem()
+            }
+            if runtime.effectiveBackground && !runtime.options.isTestDriverActive {
                 NSApplication.shared.setActivationPolicy(.accessory)
+                runtime.suppressAutoOpenedMainWindowIfNeeded()
             } else {
                 NSApplication.shared.setActivationPolicy(.regular)
             }
@@ -859,6 +985,17 @@ private struct MainWindowRootView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 460)
+                    HStack(spacing: 12) {
+                        Button("Retry Startup") {
+                            runtime.retryBoot()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Open Data Folder") {
+                            runtime.openAppSupportFolder()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.top, 4)
                 }
                 .padding(32)
                 .frame(minWidth: 640, minHeight: 420)
@@ -906,12 +1043,27 @@ private struct MenuBarRootView: View {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.red)
-                    Button("Quit") {
-                        NSApplication.shared.terminate(nil)
+                    HStack(spacing: 8) {
+                        Button("Retry Startup") {
+                            runtime.retryBoot()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button("Open Data Folder") {
+                            runtime.openAppSupportFolder()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Spacer()
+                        Button("Quit") {
+                            NSApplication.shared.terminate(nil)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
                 .padding(14)
-                .frame(width: 320)
+                .frame(width: 340)
             } else {
                 VStack(spacing: 8) {
                     ProgressView()
@@ -929,6 +1081,19 @@ private struct MenuBarRootView: View {
             }
             runtime.startIfNeeded()
         }
+    }
+}
+
+private struct MenuBarLabelView: View {
+    let runtime: AppRuntime
+
+    var body: some View {
+        Label(
+            "Secret Vault",
+            systemImage: runtime.startupError != nil
+                ? "exclamationmark.triangle.fill"
+                : "key.shield.fill"
+        )
     }
 }
 
@@ -952,13 +1117,76 @@ struct SecretVaultAppMain: App {
         }
         .defaultSize(width: 1060, height: 700)
         .defaultLaunchBehavior(
-            (runtime.options.background && !runtime.options.isTestDriverActive)
+            (runtime.effectiveBackground && !runtime.options.isTestDriverActive)
                 ? .suppressed
                 : .presented
         )
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Secret Pool...") {
+                    guard let model = runtime.appModel, !model.isModalOrApprovalActive else { return }
+                    runtime.openMainWindow()
+                    model.isPresentingCreatePool = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(runtime.appModel == nil || runtime.appModel?.isModalOrApprovalActive == true)
 
-        MenuBarExtra("Secret Vault", systemImage: "key.shield.fill") {
+                Divider()
+
+                Button("Export Encrypted Backup...") {
+                    guard let model = runtime.appModel, !model.isBusy, !model.isModalOrApprovalActive else { return }
+                    runtime.openMainWindow()
+                    model.activeBackupSheet = .export
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(
+                    runtime.appModel == nil
+                        || runtime.appModel?.isBusy == true
+                        || runtime.appModel?.isModalOrApprovalActive == true
+                )
+            }
+
+            CommandGroup(after: .toolbar) {
+                Button("Refresh Vault") {
+                    guard let model = runtime.appModel, !model.isBusy else { return }
+                    Task {
+                        await model.refreshFromVault()
+                    }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(runtime.appModel == nil || runtime.appModel?.isBusy == true)
+
+                Divider()
+
+                Button("Audit Log") {
+                    guard let model = runtime.appModel, !model.isModalOrApprovalActive else { return }
+                    runtime.openMainWindow()
+                    model.selectedSection = .auditLog
+                }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .disabled(runtime.appModel == nil || runtime.appModel?.isModalOrApprovalActive == true)
+
+                Button("MCP Setup") {
+                    guard let model = runtime.appModel, !model.isModalOrApprovalActive else { return }
+                    runtime.openMainWindow()
+                    model.selectedSection = .mcpSetup
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(runtime.appModel == nil || runtime.appModel?.isModalOrApprovalActive == true)
+            }
+
+            CommandGroup(after: .windowList) {
+                Button("Show Vault Window") {
+                    runtime.openMainWindow()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+            }
+        }
+
+        MenuBarExtra {
             MenuBarRootView(runtime: runtime)
+        } label: {
+            MenuBarLabelView(runtime: runtime)
         }
         .menuBarExtraStyle(.window)
     }

@@ -9,6 +9,29 @@ internal enum SocketFrame: Equatable, Sendable {
     case oversizedLine(closeConnection: Bool)
 }
 
+internal enum NextFrameResult: Equatable, Sendable {
+    case frame(SocketFrame)
+    case eof
+    case cancelled
+}
+
+private final class ReadCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
 internal enum SocketChannelError: Error, Sendable {
     case writeFailed(errno: Int32)
     case writeTimedOut
@@ -57,7 +80,7 @@ internal final class SocketChannel: @unchecked Sendable {
     private var discardingOversizedLine = false
     private var discardedBytes = 0
     private var pendingFrames: [SocketFrame] = []
-    private var readContinuation: CheckedContinuation<SocketFrame?, Never>?
+    private var readContinuation: (id: UUID, continuation: CheckedContinuation<NextFrameResult, Never>)?
 
     private var activeWriteSource: DispatchSourceWrite?
     private var activeWriteTimeout: DispatchWorkItem?
@@ -105,23 +128,66 @@ internal final class SocketChannel: @unchecked Sendable {
     }
 
     func nextFrame() async -> SocketFrame? {
+        if case .frame(let frame) = await nextFrameCancellable() {
+            return frame
+        }
+        return nil
+    }
+
+    func nextFrameCancellable() async -> NextFrameResult {
+        let cancelFlag = ReadCancellationFlag()
+        let readID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(returning: .eof)
+                        return
+                    }
+                    if cancelFlag.isCancelled {
+                        continuation.resume(returning: .cancelled)
+                        return
+                    }
+                    if !self.pendingFrames.isEmpty {
+                        let frame = self.pendingFrames.removeFirst()
+                        continuation.resume(returning: .frame(frame))
+                        return
+                    }
+                    if self.isClosed || self.eofReached {
+                        continuation.resume(returning: .eof)
+                        return
+                    }
+                    self.readContinuation = (readID, continuation)
+                    self.resumeReadSourceIfNeeded()
+                }
+            }
+        } onCancel: {
+            cancelFlag.cancel()
+            queue.async { [weak self] in
+                guard let self else { return }
+                if let active = self.readContinuation, active.id == readID {
+                    self.readContinuation = nil
+                    self.suspendReadSourceIfNeeded()
+                    active.continuation.resume(returning: .cancelled)
+                }
+            }
+        }
+    }
+
+    func isPeerDisconnected() async -> Bool {
         await withCheckedContinuation { continuation in
             queue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(returning: nil)
+                guard let self, !self.isClosed else {
+                    continuation.resume(returning: true)
                     return
                 }
-                if !self.pendingFrames.isEmpty {
-                    let frame = self.pendingFrames.removeFirst()
-                    continuation.resume(returning: frame)
+                var pfd = pollfd(fd: self.fd, events: Int16(POLLOUT), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, 0)
+                if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    continuation.resume(returning: true)
                     return
                 }
-                if self.isClosed || self.eofReached {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                self.readContinuation = continuation
-                self.resumeReadSourceIfNeeded()
+                continuation.resume(returning: false)
             }
         }
     }
@@ -156,9 +222,9 @@ internal final class SocketChannel: @unchecked Sendable {
         guard !isClosed else { return }
         isClosed = true
 
-        if let cont = readContinuation {
+        if let active = readContinuation {
             readContinuation = nil
-            cont.resume(returning: nil)
+            active.continuation.resume(returning: .eof)
         }
         cancelWriteSourceAndTimeout()
         if let cont = writeContinuation {
@@ -224,16 +290,16 @@ internal final class SocketChannel: @unchecked Sendable {
             }
         }
 
-        if let cont = readContinuation {
+        if let active = readContinuation {
             if !pendingFrames.isEmpty {
                 let frame = pendingFrames.removeFirst()
                 readContinuation = nil
                 suspendReadSourceIfNeeded()
-                cont.resume(returning: frame)
+                active.continuation.resume(returning: .frame(frame))
             } else if eofReached {
                 readContinuation = nil
                 suspendReadSourceIfNeeded()
-                cont.resume(returning: nil)
+                active.continuation.resume(returning: .eof)
             }
         } else if !pendingFrames.isEmpty || eofReached {
             suspendReadSourceIfNeeded()
@@ -380,6 +446,27 @@ internal final class SocketChannel: @unchecked Sendable {
 }
 
 internal enum MCPSession {
+    private static let maxBufferedFrames = 64
+
+    private enum ToolCallWatchOutcome: Sendable {
+        case completed(Data?)
+        case cancelledByClient
+        case peerDisconnected
+        case bufferOverflow
+    }
+
+    private enum WatcherStopReason: Sendable {
+        case cancelledByParent
+        case cancelledRequest
+        case peerDisconnected
+        case bufferOverflow
+    }
+
+    private enum RaceEvent: Sendable {
+        case dispatchFinished(Data?)
+        case watcherStopped(reason: WatcherStopReason, buffered: [SocketFrame])
+    }
+
     static func run(
         channel: SocketChannel,
         initialPeer: AgentPeer,
@@ -392,10 +479,19 @@ internal enum MCPSession {
 
         var peer = initialPeer
         var isInitialized = false
+        var bufferedFrames: [SocketFrame] = []
 
         while !Task.isCancelled {
-            guard let frame = await channel.nextFrame() else {
-                break
+            let frame: SocketFrame
+            if !bufferedFrames.isEmpty {
+                frame = bufferedFrames.removeFirst()
+            } else {
+                switch await channel.nextFrameCancellable() {
+                case .frame(let next):
+                    frame = next
+                case .eof, .cancelled:
+                    return
+                }
             }
 
             switch frame {
@@ -419,13 +515,39 @@ internal enum MCPSession {
                     responseBytes = MCPProtocol.encodeErrorResponse(id: id, code: code, message: message)
 
                 case .request(let request):
-                    responseBytes = await dispatch(
-                        request: request,
-                        peer: &peer,
-                        isInitialized: &isInitialized,
-                        vault: vault,
-                        onPeerUpdated: onPeerUpdated
-                    )
+                    if request.method == "tools/call", let requestID = request.id {
+                        if let cancelIdx = bufferedFrames.firstIndex(where: {
+                            isCancellationNotification(frame: $0, matching: requestID)
+                        }) {
+                            bufferedFrames.remove(at: cancelIdx)
+                            continue
+                        }
+
+                        let watchOutcome = await executeToolCallWithWatch(
+                            request: request,
+                            requestID: requestID,
+                            peer: peer,
+                            vault: vault,
+                            channel: channel,
+                            bufferedFrames: &bufferedFrames
+                        )
+                        switch watchOutcome {
+                        case .completed(let bytes):
+                            responseBytes = bytes
+                        case .cancelledByClient:
+                            continue
+                        case .peerDisconnected, .bufferOverflow:
+                            return
+                        }
+                    } else {
+                        responseBytes = await dispatch(
+                            request: request,
+                            peer: &peer,
+                            isInitialized: &isInitialized,
+                            vault: vault,
+                            onPeerUpdated: onPeerUpdated
+                        )
+                    }
                 }
 
                 if let responseBytes {
@@ -436,6 +558,137 @@ internal enum MCPSession {
                     }
                 }
             }
+        }
+    }
+
+    private static func executeToolCallWithWatch(
+        request: JSONRPCRequest,
+        requestID: JSONRPCID,
+        peer: AgentPeer,
+        vault: Vault,
+        channel: SocketChannel,
+        bufferedFrames: inout [SocketFrame]
+    ) async -> ToolCallWatchOutcome {
+        let existingBufferedCount = bufferedFrames.count
+        let (outcome, extraBuffered) = await withTaskGroup(of: RaceEvent.self) { group in
+            group.addTask {
+                let response = await executeToolCall(
+                    request: request,
+                    id: requestID,
+                    peer: peer,
+                    vault: vault
+                )
+                return .dispatchFinished(response)
+            }
+            group.addTask {
+                var localBuffered: [SocketFrame] = []
+                while !Task.isCancelled {
+                    switch await channel.nextFrameCancellable() {
+                    case .cancelled:
+                        return .watcherStopped(reason: .cancelledByParent, buffered: localBuffered)
+                    case .eof:
+                        if await channel.isPeerDisconnected() {
+                            return .watcherStopped(reason: .peerDisconnected, buffered: localBuffered)
+                        }
+                        while !Task.isCancelled {
+                            do {
+                                try await Task.sleep(for: .milliseconds(25))
+                            } catch {
+                                return .watcherStopped(reason: .cancelledByParent, buffered: localBuffered)
+                            }
+                            if await channel.isPeerDisconnected() {
+                                return .watcherStopped(reason: .peerDisconnected, buffered: localBuffered)
+                            }
+                        }
+                        return .watcherStopped(reason: .cancelledByParent, buffered: localBuffered)
+                    case .frame(let nextFrame):
+                        if isCancellationNotification(frame: nextFrame, matching: requestID) {
+                            return .watcherStopped(reason: .cancelledRequest, buffered: localBuffered)
+                        }
+                        if existingBufferedCount + localBuffered.count >= maxBufferedFrames {
+                            return .watcherStopped(reason: .bufferOverflow, buffered: localBuffered)
+                        }
+                        localBuffered.append(nextFrame)
+                    }
+                }
+                return .watcherStopped(reason: .cancelledByParent, buffered: localBuffered)
+            }
+
+            guard let first = await group.next() else {
+                return (ToolCallWatchOutcome.peerDisconnected, [SocketFrame]())
+            }
+            group.cancelAll()
+            let second = await group.next()
+
+            switch first {
+            case .dispatchFinished(let response):
+                var frames: [SocketFrame] = []
+                if case .watcherStopped(let reason, let buffered) = second {
+                    frames = buffered
+                    switch reason {
+                    case .peerDisconnected:
+                        return (.peerDisconnected, frames)
+                    case .bufferOverflow:
+                        return (.bufferOverflow, frames)
+                    case .cancelledRequest:
+                        return (.cancelledByClient, frames)
+                    case .cancelledByParent:
+                        break
+                    }
+                }
+                return (.completed(response), frames)
+
+            case .watcherStopped(let reason, let buffered):
+                switch reason {
+                case .cancelledRequest:
+                    return (.cancelledByClient, buffered)
+                case .peerDisconnected:
+                    return (.peerDisconnected, buffered)
+                case .bufferOverflow:
+                    return (.bufferOverflow, buffered)
+                case .cancelledByParent:
+                    if case .dispatchFinished(let response) = second {
+                        return (.completed(response), buffered)
+                    }
+                    return (.peerDisconnected, buffered)
+                }
+            }
+        }
+        bufferedFrames.append(contentsOf: extraBuffered)
+        return outcome
+    }
+
+    private static func isCancellationNotification(
+        frame: SocketFrame,
+        matching targetID: JSONRPCID
+    ) -> Bool {
+        guard case .line(let data) = frame else {
+            return false
+        }
+        guard case .request(let request) = MCPProtocol.decodeRequest(lineData: data),
+              request.isNotification,
+              request.method == "notifications/cancelled"
+        else {
+            return false
+        }
+        return matchesRequestID(request.params["requestId"], target: targetID)
+    }
+
+    private static func matchesRequestID(_ raw: JSONValue?, target: JSONRPCID) -> Bool {
+        guard let raw else { return false }
+        switch (raw, target) {
+        case (.string(let lhs), .string(let rhs)):
+            return lhs == rhs
+        case (.int(let lhs), .int(let rhs)):
+            return lhs == rhs
+        case (.uint(let lhs), .uint(let rhs)):
+            return lhs == rhs
+        case (.int(let lhs), .uint(let rhs)):
+            return lhs >= 0 && UInt64(lhs) == rhs
+        case (.uint(let lhs), .int(let rhs)):
+            return rhs >= 0 && lhs == UInt64(rhs)
+        default:
+            return false
         }
     }
 
@@ -488,57 +741,7 @@ internal enum MCPSession {
 
         case "tools/call":
             guard let id = request.id else { return nil }
-            guard let toolName = request.params["name"]?.stringValue, !toolName.isEmpty else {
-                return MCPProtocol.encodeErrorResponse(
-                    id: id,
-                    code: MCPProtocol.invalidParamsCode,
-                    message: "Missing or non-string required parameter 'name'"
-                )
-            }
-            guard let tool = MCPTool(rawValue: toolName) else {
-                let safeName = MCPProtocol.sanitizeDisplayString(toolName)
-                return MCPProtocol.encodeErrorResponse(
-                    id: id,
-                    code: MCPProtocol.invalidParamsCode,
-                    message: "Unknown tool: \(safeName)"
-                )
-            }
-
-            let toolArguments: [String: JSONValue]
-            if let rawArgs = request.params["arguments"] {
-                switch rawArgs {
-                case .object(let dict):
-                    toolArguments = dict
-                case .null:
-                    return MCPProtocol.encodeErrorResponse(
-                        id: id,
-                        code: MCPProtocol.invalidRequestCode,
-                        message: "Invalid Request: parameter 'arguments' must not be null"
-                    )
-                default:
-                    return MCPProtocol.encodeErrorResponse(
-                        id: id,
-                        code: MCPProtocol.invalidParamsCode,
-                        message: "Parameter 'arguments' must be a JSON object"
-                    )
-                }
-            } else {
-                toolArguments = [:]
-            }
-
-            do {
-                let result = try await tool.invoke(arguments: toolArguments, vault: vault, peer: peer)
-                return MCPProtocol.encodeResultResponse(id: id, result: result.toMCPResultJSON())
-            } catch {
-                switch error {
-                case .invalidParams(let message):
-                    return MCPProtocol.encodeErrorResponse(
-                        id: id,
-                        code: MCPProtocol.invalidParamsCode,
-                        message: message
-                    )
-                }
-            }
+            return await executeToolCall(request: request, id: id, peer: peer, vault: vault)
 
         default:
             guard let id = request.id else { return nil }
@@ -548,6 +751,65 @@ internal enum MCPSession {
                 code: MCPProtocol.methodNotFoundCode,
                 message: "Method not found: \(safeMethod)"
             )
+        }
+    }
+
+    private static func executeToolCall(
+        request: JSONRPCRequest,
+        id: JSONRPCID,
+        peer: AgentPeer,
+        vault: Vault
+    ) async -> Data {
+        guard let toolName = request.params["name"]?.stringValue, !toolName.isEmpty else {
+            return MCPProtocol.encodeErrorResponse(
+                id: id,
+                code: MCPProtocol.invalidParamsCode,
+                message: "Missing or non-string required parameter 'name'"
+            )
+        }
+        guard let tool = MCPTool(rawValue: toolName) else {
+            let safeName = MCPProtocol.sanitizeDisplayString(toolName)
+            return MCPProtocol.encodeErrorResponse(
+                id: id,
+                code: MCPProtocol.invalidParamsCode,
+                message: "Unknown tool: \(safeName)"
+            )
+        }
+
+        let toolArguments: [String: JSONValue]
+        if let rawArgs = request.params["arguments"] {
+            switch rawArgs {
+            case .object(let dict):
+                toolArguments = dict
+            case .null:
+                return MCPProtocol.encodeErrorResponse(
+                    id: id,
+                    code: MCPProtocol.invalidRequestCode,
+                    message: "Invalid Request: parameter 'arguments' must not be null"
+                )
+            default:
+                return MCPProtocol.encodeErrorResponse(
+                    id: id,
+                    code: MCPProtocol.invalidParamsCode,
+                    message: "Parameter 'arguments' must be a JSON object"
+                )
+            }
+        } else {
+            toolArguments = [:]
+        }
+
+        do {
+            let result = try await tool.invoke(arguments: toolArguments, vault: vault, peer: peer)
+            return MCPProtocol.encodeResultResponse(id: id, result: result.toMCPResultJSON())
+        } catch {
+            switch error {
+            case .invalidParams(let message):
+                return MCPProtocol.encodeErrorResponse(
+                    id: id,
+                    code: MCPProtocol.invalidParamsCode,
+                    message: message
+                )
+            }
         }
     }
 }

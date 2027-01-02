@@ -394,7 +394,7 @@ internal enum MCPTool: String, CaseIterable, Sendable {
         ]
         switch status {
         case .pending:
-            entry["status"] = .string("not_configured")
+            entry["status"] = .string("pending")
         case .synced(_, let at):
             entry["status"] = .string("synced")
             entry["synced_at"] = .string(formatISO8601(at))

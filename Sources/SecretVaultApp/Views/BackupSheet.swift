@@ -16,12 +16,18 @@ public struct BackupSheet: View {
     @Bindable public var model: VaultAppModel
     public let mode: BackupSheetMode
 
+    private struct PendingReplaceAllRestore: Sendable {
+        let filePath: AbsoluteFilePath
+        let passphrase: SecretMaterial
+    }
+
     @State private var passphraseText = ""
     @State private var confirmPassphraseText = ""
     @State private var filePathText = ""
     @State private var restoreMode: BackupRestoreMode = .merge
     @State private var localError: String?
     @State private var localSuccess: String?
+    @State private var pendingReplaceAll: PendingReplaceAllRestore?
 
     public init(model: VaultAppModel, mode: BackupSheetMode) {
         self.model = model
@@ -136,8 +142,68 @@ public struct BackupSheet: View {
         .padding(20)
         .frame(width: 500)
         .onDisappear {
+            pendingReplaceAll = nil
             clearPassphraseFields()
         }
+        .alert(
+            "Replace Entire Vault?",
+            isPresented: Binding(
+                get: { pendingReplaceAll != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingReplaceAll = nil
+                    }
+                }
+            ),
+            presenting: pendingReplaceAll
+        ) { pending in
+            Button("Cancel", role: .cancel) {
+                pendingReplaceAll = nil
+            }
+            Button("Replace All", role: .destructive) {
+                let targetPath = pending.filePath
+                let targetPassphrase = pending.passphrase
+                pendingReplaceAll = nil
+                executeRestore(
+                    filePath: targetPath,
+                    passphrase: targetPassphrase,
+                    selectedMode: .replaceAll
+                )
+            }
+        } message: { _ in
+            let poolCount = model.snapshot.pools.count
+            let keyCount = model.snapshot.pools.reduce(0) { $0 + $1.slots.count }
+            Text(Self.replaceAllConfirmationMessage(poolCount: poolCount, keyCount: keyCount))
+        }
+    }
+
+    public enum PassphraseValidationResult: Sendable {
+        case valid(SecretMaterial)
+        case invalid(String)
+    }
+
+    public static func validatePassphrase(_ raw: String) -> PassphraseValidationResult {
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .invalid("Passphrase cannot be empty.")
+        }
+        do {
+            return .valid(try SecretMaterial(raw))
+        } catch {
+            return .invalid(VaultAppModel.formatValidationError(error))
+        }
+    }
+
+    public static func requiresDestructiveConfirmation(
+        mode: BackupSheetMode,
+        restoreMode: BackupRestoreMode
+    ) -> Bool {
+        mode == .restore && restoreMode == .replaceAll
+    }
+
+    public static func replaceAllConfirmationMessage(poolCount: Int, keyCount: Int) -> String {
+        let poolWord = poolCount == 1 ? "pool" : "pools"
+        let keyWord = keyCount == 1 ? "key" : "keys"
+        return "This permanently replaces all \(poolCount) existing \(poolWord) and \(keyCount) stored \(keyWord) in your macOS Login Keychain, and revokes all active MCP approval sessions."
     }
 
     private func chooseExportFile() {
@@ -187,16 +253,12 @@ public struct BackupSheet: View {
             return
         }
 
-        guard !passphraseText.isEmpty else {
-            localError = "Passphrase cannot be empty."
-            return
-        }
-
         let passphraseMaterial: SecretMaterial
-        do {
-            passphraseMaterial = try SecretMaterial(passphraseText)
-        } catch {
-            localError = VaultAppModel.formatValidationError(error)
+        switch Self.validatePassphrase(passphraseText) {
+        case .valid(let material):
+            passphraseMaterial = material
+        case .invalid(let message):
+            localError = message
             return
         }
 
@@ -230,33 +292,52 @@ public struct BackupSheet: View {
 
         case .restore:
             let selectedMode = restoreMode
-            Task {
-                var report: BackupImportReport?
-                let error = await model.runReturningError { vault in
-                    report = try await vault.importEncryptedBackupFromFile(
-                        at: filePath,
-                        passphrase: passphraseMaterial,
-                        mode: selectedMode
-                    )
+            if Self.requiresDestructiveConfirmation(mode: mode, restoreMode: selectedMode) {
+                pendingReplaceAll = PendingReplaceAllRestore(
+                    filePath: filePath,
+                    passphrase: passphraseMaterial
+                )
+                return
+            }
+            executeRestore(
+                filePath: filePath,
+                passphrase: passphraseMaterial,
+                selectedMode: selectedMode
+            )
+        }
+    }
+
+    private func executeRestore(
+        filePath: AbsoluteFilePath,
+        passphrase: SecretMaterial,
+        selectedMode: BackupRestoreMode
+    ) {
+        Task {
+            var report: BackupImportReport?
+            let error = await model.runReturningError { vault in
+                report = try await vault.importEncryptedBackupFromFile(
+                    at: filePath,
+                    passphrase: passphrase,
+                    mode: selectedMode
+                )
+            }
+            if let error {
+                localError = error
+            } else if let report {
+                clearPassphraseFields()
+                var parts = [
+                    "Imported \(report.importedPoolCount) pool\(report.importedPoolCount == 1 ? "" : "s")",
+                    "\(report.importedKeyCount) key\(report.importedKeyCount == 1 ? "" : "s")",
+                ]
+                if !report.skippedPoolSlugs.isEmpty {
+                    parts.append("skipped \(report.skippedPoolSlugs.count) existing")
                 }
-                if let error {
-                    localError = error
-                } else if let report {
-                    clearPassphraseFields()
-                    var parts = [
-                        "Imported \(report.importedPoolCount) pool\(report.importedPoolCount == 1 ? "" : "s")",
-                        "\(report.importedKeyCount) key\(report.importedKeyCount == 1 ? "" : "s")",
-                    ]
-                    if !report.skippedPoolSlugs.isEmpty {
-                        parts.append("skipped \(report.skippedPoolSlugs.count) existing")
-                    }
-                    if report.skippedMissingSecretsCount > 0 {
-                        parts.append("\(report.skippedMissingSecretsCount) missing secret\(report.skippedMissingSecretsCount == 1 ? "" : "s") omitted")
-                    }
-                    let summary = parts.joined(separator: ", ") + "."
-                    localSuccess = summary
-                    model.showStatusMessage(summary)
+                if report.skippedMissingSecretsCount > 0 {
+                    parts.append("\(report.skippedMissingSecretsCount) missing secret\(report.skippedMissingSecretsCount == 1 ? "" : "s") omitted")
                 }
+                let summary = parts.joined(separator: ", ") + "."
+                localSuccess = summary
+                model.showStatusMessage(summary)
             }
         }
     }

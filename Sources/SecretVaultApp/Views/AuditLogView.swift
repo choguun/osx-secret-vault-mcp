@@ -108,6 +108,7 @@ public struct AuditLogView: View {
             Circle()
                 .fill(outcomeColor(for: event.outcome))
                 .frame(width: 8, height: 8)
+                .accessibilityLabel("Outcome \(event.outcome.rawValue)")
 
             Text(Self.timestampFormatter.string(from: event.timestamp))
                 .font(.caption.monospacedDigit())
