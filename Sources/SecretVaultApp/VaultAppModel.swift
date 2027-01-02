@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 import VaultCore
@@ -148,6 +149,13 @@ public final class VaultAppModel {
 
     public var isBusy: Bool {
         busyCount > 0
+    }
+
+    public var isModalOrApprovalActive: Bool {
+        approvalCoordinator.activePrompt != nil
+            || isPresentingCreatePool
+            || activeBackupSheet != nil
+            || pendingKeyReplacement != nil
     }
 
     public var selectedSection: SidebarSection?
@@ -603,6 +611,7 @@ public final class VaultAppModel {
     }
 
     public func testMCPBridge() async {
+        guard bridgeHealthCheck != .running else { return }
         guard case .running(let socketPath) = mcpStatus.state else {
             bridgeHealthCheck = .failed("MCP server is not listening.")
             return
@@ -628,6 +637,9 @@ public final class VaultAppModel {
     ) -> String? {
         if bundlePath.hasPrefix("/Volumes/") {
             return "Secret Vault is running from a mounted disk image (/Volumes). Copy SecretVault.app to /Applications before copying MCP client config paths or enabling Launch at Login."
+        }
+        if bundlePath.contains("/AppTranslocation/") {
+            return "Secret Vault is running from a quarantined App Translocation path. Move SecretVault.app into /Applications before copying MCP client config paths or enabling Launch at Login."
         }
         if bundlePath.contains("/.build/") {
             return "Secret Vault is running from a build directory (/.build). Install SecretVault.app into /Applications before copying MCP client config paths or enabling Launch at Login."
@@ -697,6 +709,13 @@ public final class VaultAppModel {
         if exited.wait(timeout: .now() + .seconds(5)) == .timedOut {
             process.terminate()
             _ = exited.wait(timeout: .now() + .milliseconds(500))
+            if process.isRunning {
+                let pid = process.processIdentifier
+                if pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                    _ = exited.wait(timeout: .now() + .milliseconds(500))
+                }
+            }
             return .failed("Bridge timed out after 5s.")
         }
 

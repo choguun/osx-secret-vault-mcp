@@ -24,7 +24,7 @@ Build a release bundle and install it atomically into `/Applications/SecretVault
 scripts/install-app.sh
 ```
 
-When `SecretVault` is already running from the install destination, `scripts/install-app.sh` sends `SIGTERM`, waits up to 5 seconds, swaps the bundle atomically, verifies the signature before removing the backup, refreshes Launch Services registration, and relaunches the app in background mode. If post-install verification fails, the script restores the previous bundle. Pass `--no-restart` to skip stopping and relaunching the running app.
+When `SecretVault` is already running from the install destination, `scripts/install-app.sh` sends `SIGTERM`, waits up to 5 seconds, swaps the bundle atomically, verifies the signature before removing the backup, refreshes Launch Services registration, and relaunches the app in background mode. If the running process does not exit within 5 seconds, the script aborts without modifying the installed bundle. If post-install verification fails, the script restores the previous bundle. Pass `--no-restart` to skip stopping and relaunching the running app.
 
 To install into a custom directory, pass `--dest`.
 
@@ -53,7 +53,7 @@ scripts/install-app.sh --sign-identity "<identity-hash-or-name>"
 
 ## Package and notarize a DMG
 
-Run `scripts/release-dmg.sh` to build a release bundle, stage `SecretVault.app` alongside an `Applications` symlink, and create a compressed UDZO disk image. The script publishes output files atomically through sibling temp files and prints the final `SHA-256` checksum.
+Run `scripts/release-dmg.sh` to build a release bundle, stage `SecretVault.app` alongside an `Applications` symlink, and create a compressed UDZO disk image. The script publishes the DMG atomically through a sibling temp file, swaps `--app-output` with backup rollback on failure, and prints the final `SHA-256` checksum.
 
 ```bash
 scripts/release-dmg.sh --universal --auto-sign --require-signed --output .build/SecretVault.dmg
@@ -75,7 +75,7 @@ Secret Vault bundles `secret-vault-mcp` at `SecretVault.app/Contents/MacOS/secre
 
 If `SecretVault.app` is not running, `secret-vault-mcp` runs `/usr/bin/open -g -a <bundle> --args --background` and waits up to 10 seconds by default (`--connect-timeout`). The bridge passes only minimal POSIX session variables `PATH`, `HOME`, `USER`, `LOGNAME`, and `TMPDIR`. Custom agent environment variables do not reach the vault process. `SecretVault` starts in `.accessory` menu bar mode with no window and no focus change. Login Item launches also open quietly in `.accessory` mode. Approval prompts still promote the app to `.regular` mode and show the main window. In `.accessory` background mode, open `SecretVault.app` from Applications, Spotlight, or the menu bar popover to show the window. Once a window is open, click the Dock icon to bring it forward.
 
-Open **MCP Setup** inside Secret Vault to verify the live bridge with **Test MCP Bridge** and copy the configuration for your installed bundle path. If the app runs from a mounted DMG under `/Volumes` or a local `/.build` directory, **MCP Setup** displays a warning banner advising you to move `SecretVault.app` into `/Applications` first. You can also add one of the snippets below manually.
+Open **MCP Setup** inside Secret Vault to verify the live bridge with **Test MCP Bridge** and copy the configuration for your installed bundle path. If the app runs from a mounted DMG under `/Volumes`, a quarantined `/AppTranslocation` path, or a local `/.build` directory, **MCP Setup** displays a warning banner advising you to move `SecretVault.app` into `/Applications` first. You can also add one of the snippets below manually.
 
 ### Claude Code
 

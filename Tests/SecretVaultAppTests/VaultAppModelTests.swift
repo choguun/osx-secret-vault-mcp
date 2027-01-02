@@ -988,6 +988,19 @@ final class VaultAppModelTests: XCTestCase {
             transactionID: AETransactionID(kAnyTransactionID)
         )
         XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(event: normalEvent))
+
+        let wrongClassEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(0x58585858),
+            eventID: AEEventID(kAEOpenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        wrongClassEvent.setParam(
+            NSAppleEventDescriptor(enumCode: DescType(keyAELaunchedAsLogInItem)),
+            forKeyword: AEKeyword(keyAEPropData)
+        )
+        XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(event: wrongClassEvent))
         XCTAssertFalse(LaunchOptions.isLaunchedAsLoginItem(event: nil))
 
         let parsed = LaunchOptions.parse(arguments: [], environment: [:], launchedAsLoginItem: true)
@@ -1003,8 +1016,78 @@ final class VaultAppModelTests: XCTestCase {
         XCTAssertTrue(canceled.lowercased().contains("canceled"))
     }
 
+    func testIsModalOrApprovalActiveReflectsAllModalAndApprovalStates() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let coordinator = ApprovalCoordinator(promptTimeoutSeconds: 30, isTouchIDSimulated: true)
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver()),
+            approvalCoordinator: coordinator
+        )
+        defer { model.stopObserving() }
+
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.isPresentingCreatePool = true
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.isPresentingCreatePool = false
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.activeBackupSheet = .export
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.activeBackupSheet = .restore
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.activeBackupSheet = nil
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.pendingKeyReplacement = KeyReplacementTarget(poolID: PoolID(), keyID: KeyID())
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.pendingKeyReplacement = nil
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        let peer = AgentPeer(
+            pid: 4242,
+            executablePath: "/usr/local/bin/codex",
+            displayName: "Codex",
+            viaSelfRelay: true,
+            uid: 501
+        )
+        let request = ApprovalConfirmationRequest(
+            poolID: PoolID(),
+            poolSlug: try PoolSlug("modal-guard"),
+            poolDisplayName: "Modal Guard",
+            policy: .requireApprovalEachTime,
+            peer: peer,
+            operationDescription: "Fetch active secret",
+            requestedAt: Date()
+        )
+        let confirmTask = Task {
+            await coordinator.requestConfirmation(request)
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline && coordinator.activePrompt == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(coordinator.activePrompt)
+        XCTAssertTrue(model.isModalOrApprovalActive)
+
+        XCTAssertTrue(coordinator.resolveActive(with: .deny(.userRejected)))
+        let decision = await confirmTask.value
+        XCTAssertEqual(decision, .deny(.userRejected))
+        XCTAssertNil(coordinator.activePrompt)
+        XCTAssertFalse(model.isModalOrApprovalActive)
+    }
+
     func testMCPBridgeHealthCheckAndInstallLocationWarning() async throws {
         XCTAssertNotNil(VaultAppModel.installLocationWarning(bundlePath: "/Volumes/Secret Vault/SecretVault.app"))
+        XCTAssertNotNil(
+            VaultAppModel.installLocationWarning(
+                bundlePath: "/private/var/folders/ab/cd/T/AppTranslocation/12345678/d/SecretVault.app"
+            )
+        )
         XCTAssertNotNil(VaultAppModel.installLocationWarning(bundlePath: "/Users/dev/repo/.build/SecretVault.app"))
         XCTAssertNil(VaultAppModel.installLocationWarning(bundlePath: "/Applications/SecretVault.app"))
 

@@ -60,7 +60,10 @@ internal struct LaunchOptions: Equatable, Sendable {
     static func isLaunchedAsLoginItem(
         event: NSAppleEventDescriptor? = NSAppleEventManager.shared().currentAppleEvent
     ) -> Bool {
-        guard let event, event.eventID == AEEventID(kAEOpenApplication) else {
+        guard let event,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEOpenApplication)
+        else {
             return false
         }
         return event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
@@ -1121,26 +1124,33 @@ struct SecretVaultAppMain: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Secret Pool...") {
+                    guard let model = runtime.appModel, !model.isModalOrApprovalActive else { return }
                     runtime.openMainWindow()
-                    runtime.appModel?.isPresentingCreatePool = true
+                    model.isPresentingCreatePool = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(runtime.appModel == nil)
+                .disabled(runtime.appModel == nil || runtime.appModel?.isModalOrApprovalActive == true)
 
                 Divider()
 
                 Button("Export Encrypted Backup...") {
+                    guard let model = runtime.appModel, !model.isBusy, !model.isModalOrApprovalActive else { return }
                     runtime.openMainWindow()
-                    runtime.appModel?.activeBackupSheet = .export
+                    model.activeBackupSheet = .export
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(runtime.appModel == nil || runtime.appModel?.isBusy == true)
+                .disabled(
+                    runtime.appModel == nil
+                        || runtime.appModel?.isBusy == true
+                        || runtime.appModel?.isModalOrApprovalActive == true
+                )
             }
 
             CommandGroup(after: .toolbar) {
                 Button("Refresh Vault") {
+                    guard let model = runtime.appModel, !model.isBusy else { return }
                     Task {
-                        await runtime.appModel?.refreshFromVault()
+                        await model.refreshFromVault()
                     }
                 }
                 .keyboardShortcut("r", modifiers: .command)
@@ -1149,18 +1159,20 @@ struct SecretVaultAppMain: App {
                 Divider()
 
                 Button("Audit Log") {
+                    guard let model = runtime.appModel, !model.isModalOrApprovalActive else { return }
                     runtime.openMainWindow()
-                    runtime.appModel?.selectedSection = .auditLog
+                    model.selectedSection = .auditLog
                 }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
-                .disabled(runtime.appModel == nil)
+                .disabled(runtime.appModel == nil || runtime.appModel?.isModalOrApprovalActive == true)
 
                 Button("MCP Setup") {
+                    guard let model = runtime.appModel, !model.isModalOrApprovalActive else { return }
                     runtime.openMainWindow()
-                    runtime.appModel?.selectedSection = .mcpSetup
+                    model.selectedSection = .mcpSetup
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(runtime.appModel == nil)
+                .disabled(runtime.appModel == nil || runtime.appModel?.isModalOrApprovalActive == true)
             }
 
             CommandGroup(after: .windowList) {

@@ -1091,6 +1091,117 @@ final class MCPServerHostTests: XCTestCase {
         await host.stop()
     }
 
+    func testHalfCloseShutdownWriteDuringPendingApprovalKeepsApprovalAliveAndReturnsResponse() async throws {
+        actor HalfCloseApprovalProbe {
+            private var started = false
+            private var cancelled = false
+            private var approved = false
+            private var startWaiters: [CheckedContinuation<Void, Never>] = []
+            private var approveWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func markStarted() {
+                started = true
+                let waiters = startWaiters
+                startWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+
+            func markCancelled() {
+                cancelled = true
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { startWaiters.append($0) }
+            }
+
+            func waitForApproval() async {
+                if approved { return }
+                await withCheckedContinuation { approveWaiters.append($0) }
+            }
+
+            func approve() {
+                approved = true
+                let waiters = approveWaiters
+                approveWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+
+            func wasCancelled() -> Bool { cancelled }
+        }
+
+        let probe = HalfCloseApprovalProbe()
+        let (dir, socketPath, service) = try makeIsolatedWorkspace()
+        let expectedSecret = "sk-halfclose-111122223333"
+        let vault = try await Vault.live(
+            appSupportDirectory: dir,
+            keychainService: service,
+            approvalConfirmHandler: { _ in
+                await probe.markStarted()
+                return await withTaskCancellationHandler {
+                    await probe.waitForApproval()
+                    if Task.isCancelled {
+                        await probe.markCancelled()
+                        return .deny(.userRejected)
+                    }
+                    return .approveOnce
+                } onCancel: {
+                    Task {
+                        await probe.markCancelled()
+                        await probe.approve()
+                    }
+                }
+            },
+            biometricEnabled: false,
+            promptTimeout: .seconds(30)
+        )
+        let pool = try await vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("halfclose-pool"),
+                displayName: "Half Close Pool",
+                accessPolicy: .requireApprovalEachTime
+            )
+        )
+        _ = try await vault.addKey(
+            poolID: pool.id,
+            label: "Primary",
+            secret: try SecretMaterial(expectedSecret)
+        )
+
+        let host = MCPServerHost(vault: vault, socketPath: socketPath)
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let client = try UnixMCPTestClient(socketPath: socketPath.rawValue)
+        defer { client.close() }
+
+        try client.sendLine(
+            #"{"jsonrpc":"2.0","id":55,"method":"tools/call","params":{"name":"get_secret","arguments":{"pool":"halfclose-pool"}}}"#
+        )
+        try client.shutdownWrite()
+
+        await probe.waitUntilStarted()
+        try await Task.sleep(for: .milliseconds(150))
+        let cancelledBeforeApprove = await probe.wasCancelled()
+        XCTAssertFalse(cancelledBeforeApprove)
+
+        await probe.approve()
+        let response = try client.readResponseLine()
+        XCTAssertEqual(response["id"], .int(55))
+        let result = try XCTUnwrap(response["result"]?.objectValue)
+        XCTAssertEqual(result["isError"]?.boolValue ?? false, false)
+        let content = try XCTUnwrap(result["content"]?.arrayValue?.first?.objectValue)
+        let text = try XCTUnwrap(content["text"]?.stringValue)
+        let payloadValue = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+        let payload = try XCTUnwrap(payloadValue.objectValue)
+        XCTAssertEqual(payload["secret"], .string(expectedSecret))
+
+        let cancelledAfterResponse = await probe.wasCancelled()
+        XCTAssertFalse(cancelledAfterResponse)
+
+        await host.stop()
+    }
+
     private static func bindRawUnixSocket(fd: Int32, path: String) throws {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -1196,9 +1307,14 @@ private final class UnixMCPTestClient {
         }
     }
 
-    func roundTrip(_ line: String) throws -> [String: JSONValue] {
-        try sendLine(line)
+    func shutdownWrite() throws {
+        guard fd >= 0 else { return }
+        if Darwin.shutdown(fd, SHUT_WR) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
 
+    func readResponseLine() throws -> [String: JSONValue] {
         var chunk = [UInt8](repeating: 0, count: 8192)
         while true {
             if let nlIndex = readBuffer.firstIndex(of: 0x0A) {
@@ -1220,6 +1336,11 @@ private final class UnixMCPTestClient {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
         }
+    }
+
+    func roundTrip(_ line: String) throws -> [String: JSONValue] {
+        try sendLine(line)
+        return try readResponseLine()
     }
 
     func callTool(id: Int64, name: String, arguments: [String: JSONValue]) throws -> DecodedToolCall {

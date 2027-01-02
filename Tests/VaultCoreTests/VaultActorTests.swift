@@ -1565,6 +1565,56 @@ final class VaultActorTests: XCTestCase {
         XCTAssertFalse(harness.keychain.contains(key.id))
     }
 
+    func testReplaceKeySecretDoesNotDeleteKeychainItemWhenPriorReadFailsWithOSStatus() async throws {
+        let recorder = OperationRecorder()
+        let harness = makeHarness(recorder: recorder)
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("replace-unreadable"),
+                displayName: "Replace Unreadable",
+                accessPolicy: .autoApprove
+            )
+        )
+        let originalSecret = try SecretMaterial("sk-unreadable-orig-11112222")
+        let key = try await harness.vault.addKey(poolID: pool.id, label: "Primary", secret: originalSecret)
+
+        let replacement = try SecretMaterial("sk-unreadable-new-33334444")
+        harness.keychain.failNextRead(for: key.id, with: .osStatus(-25308, operation: "SecItemCopyMatching"))
+        harness.stateStore.failNextSave = true
+        do {
+            _ = try await harness.vault.replaceKeySecret(
+                poolID: pool.id,
+                keyID: key.id,
+                secret: replacement
+            )
+            XCTFail("Expected storageError when stateStore.save fails during replaceKeySecret")
+        } catch {
+            XCTAssertEqual(error, .storageError("injected state persistence failure"))
+        }
+
+        XCTAssertTrue(harness.keychain.contains(key.id))
+        XCTAssertFalse(recorder.all().contains("keychain.delete"))
+        let storedAfterOSStatus = try harness.keychain.read(for: key.id)
+        XCTAssertEqual(storedAfterOSStatus.exposeUTF8(), replacement.exposeUTF8())
+
+        let secondReplacement = try SecretMaterial("sk-unreadable-enc-55556666")
+        harness.keychain.failNextRead(for: key.id, with: .invalidEncoding)
+        harness.stateStore.failNextSave = true
+        do {
+            _ = try await harness.vault.replaceKeySecret(
+                poolID: pool.id,
+                keyID: key.id,
+                secret: secondReplacement
+            )
+            XCTFail("Expected storageError when stateStore.save fails with invalidEncoding prior read")
+        } catch {
+            XCTAssertEqual(error, .storageError("injected state persistence failure"))
+        }
+
+        XCTAssertTrue(harness.keychain.contains(key.id))
+        XCTAssertFalse(recorder.all().contains("keychain.delete"))
+    }
+
     func testAtomicJSONStateStoreWrites0600BackupContainingPreviousSnapshot() throws {
         let statePath = try AbsoluteFilePath(tempDir.appendingPathComponent("vault-state.json").path)
         let backupPath = try AbsoluteFilePath(statePath.rawValue + ".bak")

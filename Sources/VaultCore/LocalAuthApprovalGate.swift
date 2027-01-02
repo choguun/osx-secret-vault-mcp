@@ -264,17 +264,6 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             return outcome != nil
         }
 
-        var canCoalesce: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            switch outcome {
-            case nil, .approved(grantSession: true):
-                return true
-            case .approved(grantSession: false), .denied:
-                return false
-            }
-        }
-
         func start(
             request: ApprovalConfirmationRequest,
             timeout: Duration,
@@ -381,38 +370,56 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             }
         }
 
-        func resolve(with newOutcome: PromptOutcome) {
-            let cont: CheckedContinuation<PromptOutcome, Never>?
+        private struct ResolutionEffects {
+            let continuation: CheckedContinuation<PromptOutcome, Never>?
             let worker: Task<Void, Never>?
             let timer: Task<Void, Never>?
             let shouldEmitFinished: Bool
+            let outcome: PromptOutcome
+        }
 
+        func resolve(with newOutcome: PromptOutcome) {
             lock.lock()
+            let effects = resolveLocked(with: newOutcome)
+            lock.unlock()
+            completeResolution(effects)
+        }
+
+        private func resolveLocked(with newOutcome: PromptOutcome) -> ResolutionEffects? {
             if self.outcome != nil {
-                lock.unlock()
-                return
+                return nil
             }
             self.outcome = newOutcome
-            cont = self.continuation
+            let cont = self.continuation
             self.continuation = nil
-            worker = self.workerTask
+            let worker = self.workerTask
             self.workerTask = nil
-            timer = self.timeoutTask
+            let timer = self.timeoutTask
             self.timeoutTask = nil
+            let shouldEmitFinished: Bool
             if !self.didEmitFinished {
                 self.didEmitFinished = true
                 shouldEmitFinished = true
             } else {
                 shouldEmitFinished = false
             }
-            lock.unlock()
+            return ResolutionEffects(
+                continuation: cont,
+                worker: worker,
+                timer: timer,
+                shouldEmitFinished: shouldEmitFinished,
+                outcome: newOutcome
+            )
+        }
 
-            worker?.cancel()
-            timer?.cancel()
-            if shouldEmitFinished {
+        private func completeResolution(_ effects: ResolutionEffects?) {
+            guard let effects else { return }
+            effects.worker?.cancel()
+            effects.timer?.cancel()
+            if effects.shouldEmitFinished {
                 onEvent(.promptFinished(id: id))
             }
-            cont?.resume(returning: newOutcome)
+            effects.continuation?.resume(returning: effects.outcome)
         }
 
         func addWaiter() -> UUID {
@@ -423,15 +430,34 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             return waiterID
         }
 
+        func addWaiterIfCoalescable() -> UUID? {
+            let waiterID = UUID()
+            lock.lock()
+            let allowed: Bool
+            switch outcome {
+            case nil, .approved(grantSession: true):
+                allowed = true
+            case .approved(grantSession: false), .denied:
+                allowed = false
+            }
+            if allowed {
+                waiters.insert(waiterID)
+            }
+            lock.unlock()
+            return allowed ? waiterID : nil
+        }
+
         func removeWaiter(_ waiterID: UUID) {
-            let shouldCancel: Bool
             lock.lock()
             waiters.remove(waiterID)
-            shouldCancel = waiters.isEmpty && outcome == nil
-            lock.unlock()
-            if shouldCancel {
-                cancelSuperseded()
+            let effects: ResolutionEffects?
+            if waiters.isEmpty && outcome == nil {
+                effects = resolveLocked(with: .denied(.userRejected))
+            } else {
+                effects = nil
             }
+            lock.unlock()
+            completeResolution(effects)
         }
 
         func cancelSuperseded() {
@@ -555,10 +581,9 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             if let coalesceKey,
                let inFlightID = coalescedSessionPrompts[coalesceKey],
                let inFlight = activePrompts[inFlightID],
-               inFlight.controller.canCoalesce,
                inFlight.controller.policy == request.policy,
-               inFlight.controller.generation == generationSnapshot {
-                let waiterID = inFlight.controller.addWaiter()
+               inFlight.controller.generation == generationSnapshot,
+               let waiterID = inFlight.controller.addWaiterIfCoalescable() {
                 let coalescedDecision = await awaitDecision(
                     controller: inFlight.controller,
                     decisionTask: inFlight.decisionTask,

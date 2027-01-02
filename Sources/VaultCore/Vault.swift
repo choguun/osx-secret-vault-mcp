@@ -431,9 +431,22 @@ public actor Vault {
             throw .keyNotFound(keyID)
         }
 
+        enum PriorKeychainState {
+            case secret(SecretMaterial)
+            case missing
+            case unreadable
+        }
+
         let now = dependencies.clock.now()
         let fingerprint = KeyFingerprint.derive(from: secret)
-        let priorSecret = try? dependencies.keychain.read(for: keyID)
+        let priorState: PriorKeychainState
+        do {
+            priorState = .secret(try dependencies.keychain.read(for: keyID))
+        } catch .itemNotFound {
+            priorState = .missing
+        } catch {
+            priorState = .unreadable
+        }
         do {
             try dependencies.keychain.save(secret: secret, for: keyID, label: existingSlot.label)
         } catch {
@@ -467,10 +480,13 @@ public actor Vault {
             try dependencies.stateStore.save(nextPools)
             pools = nextPools
         } catch {
-            if let priorSecret {
-                try? dependencies.keychain.save(secret: priorSecret, for: keyID, label: existingSlot.label)
-            } else {
+            switch priorState {
+            case .secret(let old):
+                try? dependencies.keychain.save(secret: old, for: keyID, label: existingSlot.label)
+            case .missing:
                 try? dependencies.keychain.delete(for: keyID)
+            case .unreadable:
+                break
             }
             throw error
         }

@@ -75,7 +75,11 @@ if [[ "$AUTO_SIGN" -eq 1 && "$EXPLICIT_SIGN_IDENTITY" -eq 1 ]]; then
 fi
 
 mkdir -p "$DEST_DIR"
-DEST_DIR="$(cd "$DEST_DIR" && pwd -P)"
+RAW_DEST_DIR="$(cd -L "$DEST_DIR" && pwd -L)"
+DEST_DIR="$(cd -P "$DEST_DIR" && pwd -P)"
+if [[ ! "$RAW_DEST_DIR" -ef "$DEST_DIR" ]]; then
+    RAW_DEST_DIR="$DEST_DIR"
+fi
 if [[ -z "${DEST_DIR//\//}" ]]; then
     echo "error: refusing root install destination" >&2
     exit 2
@@ -112,6 +116,7 @@ ditto "$STAGED_APP" "$DEST_STAGING"
 codesign --verify --deep --strict "$DEST_STAGING"
 
 TARGET_EXEC="$TARGET_APP/Contents/MacOS/SecretVault"
+RAW_TARGET_EXEC="$RAW_DEST_DIR/SecretVault.app/Contents/MacOS/SecretVault"
 RUNNING_PIDS=()
 WAS_RUNNING=0
 if [[ "$NO_RESTART" -eq 0 ]]; then
@@ -122,7 +127,7 @@ if [[ "$NO_RESTART" -eq 0 ]]; then
         pid="${trimmed%%[[:space:]]*}"
         rest="${trimmed#"$pid"}"
         comm="${rest#"${rest%%[![:space:]]*}"}"
-        if [[ "$comm" == "$TARGET_EXEC" ]]; then
+        if [[ "$comm" == "$TARGET_EXEC" || "$comm" == "$RAW_TARGET_EXEC" ]]; then
             RUNNING_PIDS+=("$pid")
         fi
     done <<<"$PS_OUTPUT"
@@ -143,6 +148,22 @@ if [[ "$NO_RESTART" -eq 0 ]]; then
             fi
             sleep 0.1
         done
+
+        LINGERING_PIDS=()
+        for pid in "${RUNNING_PIDS[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                LINGERING_PIDS+=("$pid")
+            fi
+        done
+        if [[ "${#LINGERING_PIDS[@]}" -gt 0 ]]; then
+            still_alive=1
+        else
+            still_alive=0
+        fi
+        if [[ "$still_alive" -eq 1 ]]; then
+            echo "error: SecretVault process(es) did not exit within 5s after SIGTERM (PIDs: ${LINGERING_PIDS[*]}); aborting install without modifying $TARGET_APP" >&2
+            exit 1
+        fi
     fi
 fi
 
