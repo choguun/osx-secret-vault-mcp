@@ -10,23 +10,40 @@ import VaultMCP
 
 internal struct LaunchOptions: Equatable, Sendable {
     static let defaultApprovalTimeoutSeconds: TimeInterval = 60
+#if DEBUG
     static let maxApprovalTimeoutSeconds: TimeInterval = 86_400
+#endif
 
     var appSupportDirectory: URL?
     var keychainService: String?
     var socketPath: String?
     var background: Bool = false
-    var testDriverSocketPath: String?
     var revealTTLSeconds: TimeInterval = VaultAppModel.defaultRevealTTLSeconds
     var clipboardTTLSeconds: TimeInterval = ClipboardGuard.defaultClearAfterSeconds
+#if DEBUG
+    var testDriverSocketPath: String?
     var simulateTouchID: Bool = false
     var approvalTimeoutSeconds: TimeInterval = LaunchOptions.defaultApprovalTimeoutSeconds
+#endif
+
+    var isTestDriverActive: Bool {
+#if DEBUG
+        testDriverSocketPath != nil
+#else
+        false
+#endif
+    }
 
     var effectiveBiometricEnabled: Bool {
+#if DEBUG
         !(testDriverSocketPath != nil && simulateTouchID)
+#else
+        true
+#endif
     }
 
     var effectiveApprovalTimeoutSeconds: TimeInterval {
+#if DEBUG
         guard testDriverSocketPath != nil else {
             return Self.defaultApprovalTimeoutSeconds
         }
@@ -34,6 +51,9 @@ internal struct LaunchOptions: Equatable, Sendable {
             return Self.defaultApprovalTimeoutSeconds
         }
         return min(approvalTimeoutSeconds, Self.maxApprovalTimeoutSeconds)
+#else
+        Self.defaultApprovalTimeoutSeconds
+#endif
     }
 
     static func parse(
@@ -85,13 +105,6 @@ internal struct LaunchOptions: Equatable, Sendable {
             case "--background":
                 options.background = true
                 index += 1
-            case "--test-driver-socket":
-                if index + 1 < arguments.count {
-                    options.testDriverSocketPath = arguments[index + 1]
-                    index += 2
-                } else {
-                    index += 1
-                }
             case "--reveal-ttl-seconds":
                 if index + 1 < arguments.count,
                    let parsed = Double(arguments[index + 1]),
@@ -112,6 +125,14 @@ internal struct LaunchOptions: Equatable, Sendable {
                 } else {
                     index += 1
                 }
+#if DEBUG
+            case "--test-driver-socket":
+                if index + 1 < arguments.count {
+                    options.testDriverSocketPath = arguments[index + 1]
+                    index += 2
+                } else {
+                    index += 1
+                }
             case "--simulate-touch-id":
                 options.simulateTouchID = true
                 index += 1
@@ -125,6 +146,7 @@ internal struct LaunchOptions: Equatable, Sendable {
                 } else {
                     index += 1
                 }
+#endif
             default:
                 index += 1
             }
@@ -167,23 +189,77 @@ internal final class ApprovalEventRelay {
     }
 }
 
+internal final class ReopenNotificationObserver: NSObject, @unchecked Sendable {
+    private let center: DistributedNotificationCenter
+    private let onReopen: @Sendable () -> Void
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(
+        center: DistributedNotificationCenter = .default(),
+        name: Notification.Name,
+        object: String,
+        onReopen: @escaping @Sendable () -> Void
+    ) {
+        self.center = center
+        self.onReopen = onReopen
+        super.init()
+        center.addObserver(
+            self,
+            selector: #selector(handleNotification(_:)),
+            name: name,
+            object: object,
+            suspensionBehavior: .deliverImmediately
+        )
+    }
+
+    @objc private func handleNotification(_ notification: Notification) {
+        lock.lock()
+        let isStopped = stopped
+        lock.unlock()
+        guard !isStopped else { return }
+        onReopen()
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        lock.unlock()
+        center.removeObserver(self)
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 @MainActor
 @Observable
-internal final class AppRuntime: TestDriverHostDelegate {
+internal final class AppRuntime {
+    static let reopenWindowNotificationName = Notification.Name("com.choguun.osx-secret-vault-mcp.reopenWindow")
+
     let options: LaunchOptions
     private(set) var appModel: VaultAppModel?
     private(set) var startupError: String?
 
     private var instanceGuard: SingleInstanceGuard?
+    private var reopenObserver: ReopenNotificationObserver?
     private var vault: Vault?
     private var approvalCoordinator: ApprovalCoordinator?
     private var approvalEventRelay: ApprovalEventRelay?
     private var screenLockObserver: ScreenLockObserver?
     private var mcpHost: MCPServerHost?
+#if DEBUG
     private var testDriverServer: TestDriverServer?
+#endif
     private var bootTask: Task<Void, Never>?
     private var bootStarted = false
     private var shutdownStarted = false
+    private var pendingOpenMainWindow = false
 
     private weak var mainWindow: NSWindow?
     private var fallbackWindow: NSWindow?
@@ -222,8 +298,13 @@ internal final class AppRuntime: TestDriverHostDelegate {
         bootTask?.cancel()
         bootTask = nil
 
+#if DEBUG
         testDriverServer?.stop()
         testDriverServer = nil
+#endif
+
+        reopenObserver?.stop()
+        reopenObserver = nil
 
         screenLockObserver?.stop()
         screenLockObserver = nil
@@ -255,32 +336,43 @@ internal final class AppRuntime: TestDriverHostDelegate {
     }
 
     func openMainWindow() {
+        guard !shutdownStarted else { return }
         if NSApplication.shared.activationPolicy() != .regular {
             NSApplication.shared.setActivationPolicy(.regular)
         }
         if let window = existingMainWindow() {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
             window.makeKeyAndOrderFront(nil)
             NSApplication.shared.activate(ignoringOtherApps: true)
             return
         }
         if let openSwiftUIWindow {
             openSwiftUIWindow()
+            if let window = existingMainWindow() {
+                if window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
+                window.makeKeyAndOrderFront(nil)
+            }
             NSApplication.shared.activate(ignoringOtherApps: true)
             return
         }
-        _ = driverEnsureMainWindow()
-        NSApplication.shared.activate(ignoringOtherApps: true)
-    }
-
-    func driverMainWindowIsVisible() -> Bool {
-        if let window = existingMainWindow() {
-            return window.isVisible
+        if let window = ensureMainWindow() {
+            window.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        } else {
+            pendingOpenMainWindow = true
         }
-        return false
     }
 
-    func driverEnsureMainWindow() -> NSWindow? {
+    @discardableResult
+    func ensureMainWindow() -> NSWindow? {
         if let existing = existingMainWindow() {
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
+            }
             if !existing.isVisible {
                 existing.orderFrontRegardless()
             }
@@ -304,6 +396,9 @@ internal final class AppRuntime: TestDriverHostDelegate {
         window.title = "Secret Vault"
         window.isReleasedWhenClosed = false
         window.contentView = hostingView
+        if !options.isTestDriverActive {
+            window.center()
+        }
         window.orderFrontRegardless()
         fallbackWindow = window
         mainWindow = window
@@ -311,39 +406,9 @@ internal final class AppRuntime: TestDriverHostDelegate {
         return window
     }
 
-    func driverOpenMainWindow() {
-        openMainWindow()
-    }
-
-    func driverRequestQuit() {
-        Self.performOnMainRunLoop {
-            NSApplication.shared.terminate(nil)
-        }
-    }
-
-    func driverTriggerScreenLock() async {
-        screenLockObserver?.triggerLock()
-        let deadline = ContinuousClock().now + .milliseconds(500)
-        while ContinuousClock().now < deadline {
-            let sessionsEmpty: Bool
-            if let vault {
-                sessionsEmpty = await vault.activeApprovalSessions().isEmpty
-            } else {
-                sessionsEmpty = true
-            }
-            let promptDismissed = approvalCoordinator?.activePrompt == nil
-            if sessionsEmpty && promptDismissed {
-                break
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        await appModel?.refreshActiveSessions()
-        await appModel?.refreshAuditEvents()
-    }
-
     private func presentWindowForApproval() {
-        if options.testDriverSocketPath != nil {
-            _ = driverEnsureMainWindow()
+        if options.isTestDriverActive {
+            _ = ensureMainWindow()
         } else {
             openMainWindow()
         }
@@ -380,7 +445,9 @@ internal final class AppRuntime: TestDriverHostDelegate {
 
         var createdHost: MCPServerHost?
         var createdModel: VaultAppModel?
+#if DEBUG
         var createdDriver: TestDriverServer?
+#endif
         var createdCoordinator: ApprovalCoordinator?
         var createdApprovalEventRelay: ApprovalEventRelay?
         var createdScreenLockObserver: ScreenLockObserver?
@@ -392,10 +459,28 @@ internal final class AppRuntime: TestDriverHostDelegate {
             )
 
             guard let acquiredGuard = try SingleInstanceGuard.acquire(paths: paths) else {
-                activateExistingInstanceIfNeeded()
+                if !options.background {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        Self.reopenWindowNotificationName,
+                        object: paths.appSupportDirectory.path,
+                        userInfo: nil,
+                        deliverImmediately: true
+                    )
+                    activateExistingInstanceIfNeeded()
+                }
                 Darwin.exit(0)
             }
             self.instanceGuard = acquiredGuard
+
+            let reopenObserver = ReopenNotificationObserver(
+                name: Self.reopenWindowNotificationName,
+                object: paths.appSupportDirectory.path
+            ) { [weak self] in
+                AppRuntime.performOnMainRunLoop {
+                    self?.openMainWindow()
+                }
+            }
+            self.reopenObserver = reopenObserver
 
             let bridgePath = try Self.resolveBridgePath()
             let socketPath: AbsoluteFilePath
@@ -502,6 +587,7 @@ internal final class AppRuntime: TestDriverHostDelegate {
                 return
             }
 
+#if DEBUG
             if let driverPathRaw = options.testDriverSocketPath {
                 let driverSocketPath = try AbsoluteFilePath(driverPathRaw)
                 let server = TestDriverServer(
@@ -529,17 +615,24 @@ internal final class AppRuntime: TestDriverHostDelegate {
                 }
                 self.testDriverServer = server
             }
+#endif
 
             if let window = existingMainWindow() {
                 model.attachMainWindow(window)
             }
             model.startObserving()
             self.appModel = model
+            if pendingOpenMainWindow {
+                pendingOpenMainWindow = false
+                openMainWindow()
+            }
         } catch {
+#if DEBUG
             createdDriver?.stop()
             if self.testDriverServer === createdDriver {
                 self.testDriverServer = nil
             }
+#endif
             createdScreenLockObserver?.stop()
             if self.screenLockObserver === createdScreenLockObserver {
                 self.screenLockObserver = nil
@@ -600,6 +693,51 @@ internal final class AppRuntime: TestDriverHostDelegate {
     }
 }
 
+#if DEBUG
+extension AppRuntime: TestDriverHostDelegate {
+    func driverMainWindowIsVisible() -> Bool {
+        if let window = existingMainWindow() {
+            return window.isVisible
+        }
+        return false
+    }
+
+    func driverEnsureMainWindow() -> NSWindow? {
+        ensureMainWindow()
+    }
+
+    func driverOpenMainWindow() {
+        openMainWindow()
+    }
+
+    func driverRequestQuit() {
+        Self.performOnMainRunLoop {
+            NSApplication.shared.terminate(nil)
+        }
+    }
+
+    func driverTriggerScreenLock() async {
+        screenLockObserver?.triggerLock()
+        let deadline = ContinuousClock().now + .milliseconds(500)
+        while ContinuousClock().now < deadline {
+            let sessionsEmpty: Bool
+            if let vault {
+                sessionsEmpty = await vault.activeApprovalSessions().isEmpty
+            } else {
+                sessionsEmpty = true
+            }
+            let promptDismissed = approvalCoordinator?.activePrompt == nil
+            if sessionsEmpty && promptDismissed {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await appModel?.refreshActiveSessions()
+        await appModel?.refreshAuditEvents()
+    }
+}
+#endif
+
 @MainActor
 internal final class SecretVaultAppDelegate: NSObject, NSApplicationDelegate {
     weak var runtime: AppRuntime?
@@ -611,13 +749,18 @@ internal final class SecretVaultAppDelegate: NSObject, NSApplicationDelegate {
         installTerminationSignals()
 
         if let runtime {
-            if runtime.options.background && runtime.options.testDriverSocketPath == nil {
+            if runtime.options.background && !runtime.options.isTestDriverActive {
                 NSApplication.shared.setActivationPolicy(.accessory)
             } else {
                 NSApplication.shared.setActivationPolicy(.regular)
             }
             runtime.startIfNeeded()
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        runtime?.openMainWindow()
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -809,7 +952,7 @@ struct SecretVaultAppMain: App {
         }
         .defaultSize(width: 1060, height: 700)
         .defaultLaunchBehavior(
-            (runtime.options.background && runtime.options.testDriverSocketPath == nil)
+            (runtime.options.background && !runtime.options.isTestDriverActive)
                 ? .suppressed
                 : .presented
         )

@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import Darwin
 import Dispatch
@@ -1537,3 +1538,4 @@ internal final class TestDriverServer: @unchecked Sendable {
         _ = unlink(socketPath.rawValue)
     }
 }
+#endif
