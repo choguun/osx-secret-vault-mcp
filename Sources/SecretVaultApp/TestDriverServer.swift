@@ -13,6 +13,11 @@ internal protocol TestDriverHostDelegate: AnyObject {
     func driverEnsureMainWindow() -> NSWindow?
     func driverOpenMainWindow()
     func driverRequestQuit()
+    func driverTriggerScreenLock() async
+}
+
+internal extension TestDriverHostDelegate {
+    func driverTriggerScreenLock() async {}
 }
 
 internal enum TestDriverServerError: Error, CustomStringConvertible {
@@ -292,6 +297,23 @@ internal final class TestDriverServer: @unchecked Sendable {
             }
             return await captureMenuBarPopover(to: path)
 
+        case "resolve_approval":
+            return await handleResolveApproval(payload)
+
+        case "trigger_screen_lock":
+            await hostDelegate?.driverTriggerScreenLock()
+            return [
+                "ok": true,
+                "active_session_count": appModel.activeSessions.count,
+                "has_active_approval": appModel.approvalCoordinator.activePrompt != nil,
+            ]
+
+        case "revoke_sessions":
+            return await handleRevokeSessions(payload)
+
+        case "cleanup_orphans":
+            return await handleCleanupOrphans(payload)
+
         default:
             return ["ok": false, "error": "Unknown command '\(command)'"]
         }
@@ -458,6 +480,48 @@ internal final class TestDriverServer: @unchecked Sendable {
 
         let currentSnippet = appModel.clientConfigSnippet(for: appModel.selectedSnippetClient)
 
+        let activeApprovalPayload: Any = {
+            guard let prompt = appModel.approvalCoordinator.activePrompt else {
+                return NSNull()
+            }
+            return [
+                "id": prompt.id.uuidString,
+                "pool_slug": prompt.request.poolSlug.rawValue,
+                "pool_display_name": prompt.request.poolDisplayName,
+                "operation": prompt.request.operationDescription,
+                "peer_display_name": prompt.request.peer.displayName,
+                "peer_executable": prompt.request.peer.executablePath,
+                "peer_pid": Int(prompt.request.peer.pid),
+                "via_self_relay": prompt.request.peer.viaSelfRelay,
+                "reported_client_name": prompt.request.peer.reportedClientName ?? NSNull(),
+                "reported_key_hint": prompt.request.reportedKeyHint?.maskedDisplay ?? NSNull(),
+                "exhaustion_reason": prompt.request.exhaustionReason?.rawValue ?? NSNull(),
+                "allows_session": prompt.allowsSessionApproval,
+                "queue_count": appModel.approvalCoordinator.queuedCount,
+                "total_pending_count": appModel.approvalCoordinator.totalPendingCount,
+            ] as [String: Any]
+        }()
+
+        let activeSessionsPayload: [[String: Any]] = appModel.activeSessions.map { session in
+            [
+                "id": session.id.rawValue.uuidString,
+                "pool_slug": session.poolSlug.rawValue,
+                "agent_display_name": session.agentDisplayName,
+                "agent_executable": session.grantKey.executablePath,
+                "pid": Int(session.grantKey.pid),
+                "expires_at": session.expiresAt.ISO8601Format(),
+            ]
+        }
+
+        let report = appModel.reconciliationReport
+        let reconciliationPayload: [String: Any] = [
+            "newly_missing_count": report.newlyMissingKeys.count,
+            "restored_count": report.restoredKeys.count,
+            "orphan_count": report.orphanedKeyIDs.count,
+            "newly_missing_ids": report.newlyMissingKeys.map(\.rawValue.uuidString),
+            "orphan_ids": report.orphanedKeyIDs.map(\.rawValue.uuidString),
+        ]
+
         return [
             "ok": true,
             "selected_section": selectedSectionValue,
@@ -465,6 +529,9 @@ internal final class TestDriverServer: @unchecked Sendable {
             "mcp_state": mcpStateName,
             "mcp_socket": mcpSocketValue,
             "connected_peers": peersPayload,
+            "active_approval": activeApprovalPayload,
+            "active_sessions": activeSessionsPayload,
+            "reconciliation": reconciliationPayload,
             "revealed_key_id": appModel.revealedSecret?.keyID.rawValue.uuidString ?? NSNull(),
             "revealed_pool_id": appModel.revealedSecret?.poolID.rawValue.uuidString ?? NSNull(),
             "is_secret_revealed": appModel.revealedSecret != nil,
@@ -823,6 +890,118 @@ internal final class TestDriverServer: @unchecked Sendable {
         default:
             return ["ok": false, "error": "Unknown action '\(action)'"]
         }
+    }
+
+    @MainActor
+    private func handleResolveApproval(_ payload: [String: Any]) async -> [String: Any] {
+        guard let decisionRaw = payload["decision"] as? String else {
+            return ["ok": false, "error": "Missing 'decision' for resolve_approval"]
+        }
+
+        let requestedPromptID: UUID?
+        if let rawPromptID = payload["prompt_id"], !(rawPromptID is NSNull) {
+            guard let promptIDString = rawPromptID as? String,
+                  let parsedID = UUID(uuidString: promptIDString)
+            else {
+                return ["ok": false, "error": "Invalid 'prompt_id' for resolve_approval"]
+            }
+            requestedPromptID = parsedID
+        } else {
+            requestedPromptID = nil
+        }
+
+        guard let active = appModel.approvalCoordinator.activePrompt else {
+            return ["ok": false, "error": "No active approval prompt"]
+        }
+
+        let decision: ApprovalConfirmationDecision
+        switch decisionRaw {
+        case "deny":
+            decision = .deny(.userRejected)
+        case "approve_once":
+            decision = .approveOnce
+        case "approve_session":
+            if (requestedPromptID == nil || requestedPromptID == active.id) && !active.allowsSessionApproval {
+                return ["ok": false, "error": "Active approval prompt does not allow session grants"]
+            }
+            decision = .approveForSession
+        default:
+            return ["ok": false, "error": "Invalid decision '\(decisionRaw)'"]
+        }
+
+        let resolved: Bool
+        if let requestedPromptID {
+            resolved = appModel.approvalCoordinator.resolvePrompt(id: requestedPromptID, with: decision)
+        } else {
+            resolved = appModel.approvalCoordinator.resolveActive(with: decision)
+        }
+        guard resolved else {
+            if let requestedPromptID {
+                return ["ok": false, "error": "Approval prompt '\(requestedPromptID.uuidString)' is not active"]
+            }
+            return ["ok": false, "error": "Active approval prompt was already dismissed"]
+        }
+
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(40))
+        await appModel.refreshActiveSessions()
+        await appModel.refreshAuditEvents()
+
+        return [
+            "ok": true,
+            "resolved_id": (requestedPromptID ?? active.id).uuidString,
+            "decision": decisionRaw,
+            "remaining_queue_count": appModel.approvalCoordinator.queuedCount,
+            "active_session_count": appModel.activeSessions.count,
+        ]
+    }
+
+    @MainActor
+    private func handleRevokeSessions(_ payload: [String: Any]) async -> [String: Any] {
+        let targetPoolID: PoolID?
+        if let slugRaw = payload["pool_slug"] as? String, !slugRaw.isEmpty {
+            guard let slug = try? PoolSlug(slugRaw),
+                  let pool = appModel.snapshot.pool(slug: slug)
+            else {
+                return ["ok": false, "error": "Pool '\(slugRaw)' not found"]
+            }
+            targetPoolID = pool.id
+        } else {
+            targetPoolID = nil
+        }
+
+        await appModel.revokeApprovalSessions(poolID: targetPoolID)
+        return [
+            "ok": true,
+            "active_session_count": appModel.activeSessions.count,
+        ]
+    }
+
+    @MainActor
+    private func handleCleanupOrphans(_ payload: [String: Any]) async -> [String: Any] {
+        let idsToDelete: [KeyID]
+        if let rawIDs = payload["key_ids"] as? [String] {
+            var parsed: [KeyID] = []
+            for raw in rawIDs {
+                guard let uuid = UUID(uuidString: raw) else {
+                    return ["ok": false, "error": "Invalid key UUID '\(raw)'"]
+                }
+                parsed.append(KeyID(uuid))
+            }
+            idsToDelete = parsed
+        } else {
+            idsToDelete = appModel.reconciliationReport.orphanedKeyIDs
+        }
+
+        let ok = await appModel.deleteOrphanedKeychainItems(idsToDelete)
+        guard ok else {
+            return ["ok": false, "error": appModel.bannerError ?? "Failed to clean up orphans"]
+        }
+        return [
+            "ok": true,
+            "deleted_count": idsToDelete.count,
+            "remaining_orphan_count": appModel.reconciliationReport.orphanedKeyIDs.count,
+        ]
     }
 
     @MainActor

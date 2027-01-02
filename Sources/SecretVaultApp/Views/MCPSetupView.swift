@@ -19,6 +19,7 @@ public struct MCPSetupView: View {
             VStack(alignment: .leading, spacing: 14) {
                 serverStatusCard
                 connectedPeersCard
+                ActiveSessionsSectionView(model: model)
                 clientSnippetCard
             }
             .padding(18)
