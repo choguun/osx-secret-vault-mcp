@@ -138,6 +138,7 @@ public struct PoolDetailView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(model.isBusy || eligibleKeyCount < 2)
+                        .accessibilityLabel("Rotate active key for \(pool.displayName)")
 
                         Button {
                             showingEditPool = true
@@ -155,6 +156,7 @@ public struct PoolDetailView: View {
                         .buttonStyle(.bordered)
                         .disabled(model.isBusy)
                         .help("Delete Pool")
+                        .accessibilityLabel("Delete Pool \(pool.displayName)")
                     }
                 }
 
@@ -341,6 +343,7 @@ public struct PoolDetailView: View {
                         .buttonStyle(.borderless)
                         .disabled(index == 0 || model.isBusy)
                         .help("Move Up")
+                        .accessibilityLabel("Move \(slot.label) up")
 
                         Button {
                             moveSlot(from: index, to: index + 1)
@@ -352,6 +355,7 @@ public struct PoolDetailView: View {
                         .buttonStyle(.borderless)
                         .disabled(index + 1 >= pool.slots.count || model.isBusy)
                         .help("Move Down")
+                        .accessibilityLabel("Move \(slot.label) down")
                     }
                 }
                 .frame(width: 44)
@@ -440,6 +444,7 @@ public struct PoolDetailView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(model.isBusy)
+                .accessibilityLabel("Copy \(slot.label) secret")
 
                 if canResetCooldown {
                     Button {
@@ -493,6 +498,7 @@ public struct PoolDetailView: View {
                 .controlSize(.small)
                 .disabled(model.isBusy)
                 .help("Delete Key")
+                .accessibilityLabel("Delete key \(slot.label)")
             }
             .padding(.leading, 56)
         }

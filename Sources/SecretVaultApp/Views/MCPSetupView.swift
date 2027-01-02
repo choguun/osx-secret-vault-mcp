@@ -5,7 +5,6 @@ import VaultMCP
 
 public struct MCPSetupView: View {
     @Bindable public var model: VaultAppModel
-    @State private var activeBackupSheet: BackupSheetMode?
 
     public init(model: VaultAppModel) {
         self.model = model
@@ -15,9 +14,16 @@ public struct MCPSetupView: View {
         model.clientConfigSnippet(for: model.selectedSnippetClient)
     }
 
+    private var installWarning: String? {
+        VaultAppModel.installLocationWarning()
+    }
+
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if let warning = installWarning {
+                    installLocationWarningBanner(warning)
+                }
                 serverStatusCard
                 connectedPeersCard
                 ActiveSessionsSectionView(model: model)
@@ -27,9 +33,29 @@ public struct MCPSetupView: View {
             }
             .padding(18)
         }
-        .sheet(item: $activeBackupSheet) { mode in
-            BackupSheet(model: model, mode: mode)
+    }
+
+    private func installLocationWarningBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Install Secret Vault in /Applications")
+                    .font(.subheadline.weight(.semibold))
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+        )
     }
 
     private var serverStatusCard: some View {
@@ -61,6 +87,55 @@ public struct MCPSetupView: View {
                         isCopyEnabled: true
                     )
                 }
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task {
+                            await model.testMCPBridge()
+                        }
+                    } label: {
+                        Label("Test MCP Bridge", systemImage: "stethoscope")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(listeningSocketPath == nil || model.bridgeHealthCheck == .running)
+
+                    bridgeHealthBadge
+
+                    Spacer(minLength: 4)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bridgeHealthBadge: some View {
+        switch model.bridgeHealthCheck {
+        case .idle:
+            EmptyView()
+        case .running:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Testing bridge...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .succeeded(let toolCount, let elapsedMs):
+            StatusPill(
+                text: "Bridge OK · \(toolCount) \(toolCount == 1 ? "tool" : "tools") · \(elapsedMs)ms",
+                tint: .green,
+                systemImage: "checkmark.circle.fill"
+            )
+        case .failed(let message):
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
             }
         }
     }
@@ -124,6 +199,7 @@ public struct MCPSetupView: View {
             .controlSize(.small)
             .disabled(!isCopyEnabled)
             .help("Copy \(title)")
+            .accessibilityLabel("Copy \(title)")
         }
     }
 
@@ -278,7 +354,7 @@ public struct MCPSetupView: View {
 
                 HStack(spacing: 8) {
                     Button {
-                        activeBackupSheet = .export
+                        model.activeBackupSheet = .export
                     } label: {
                         Label("Export Backup...", systemImage: "lock.doc")
                     }
@@ -287,7 +363,7 @@ public struct MCPSetupView: View {
                     .disabled(model.isBusy)
 
                     Button {
-                        activeBackupSheet = .restore
+                        model.activeBackupSheet = .restore
                     } label: {
                         Label("Import Backup...", systemImage: "arrow.down.doc")
                     }
