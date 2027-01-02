@@ -173,12 +173,62 @@ private actor InMemoryAuditLog: AuditLogStore {
 
 private actor ControllableApprovalGate: ApprovalGate {
     var nextDecision: ApprovalDecision = .approvedAuto
+    var nextHumanAuthResult: BiometricAuthResult = .authenticated
+    private let humanAuthEnabled: Bool
     private var pendingContinuation: CheckedContinuation<ApprovalDecision, Never>?
     private var waitingForEnterContinuation: CheckedContinuation<Void, Never>?
+    private var pendingHumanAuthContinuation: CheckedContinuation<BiometricAuthResult, Never>?
+    private var waitingForHumanAuthEnterContinuation: CheckedContinuation<Void, Never>?
     var suspendNextAuthorize = false
+    var suspendNextHumanAuth = false
     var revokedPoolIDs: [PoolID?] = []
     var revokedSessionIDs: [ApprovalSessionID] = []
     var recordedPolicies: [MCPAccessPolicy] = []
+    var recordedHumanReasons: [String] = []
+
+    init(humanAuthEnabled: Bool = false) {
+        self.humanAuthEnabled = humanAuthEnabled
+    }
+
+    nonisolated var requiresHumanAuthentication: Bool {
+        humanAuthEnabled
+    }
+
+    func setNextHumanAuthResult(_ result: BiometricAuthResult) {
+        nextHumanAuthResult = result
+    }
+
+    func enableSuspendOnNextHumanAuth() {
+        suspendNextHumanAuth = true
+    }
+
+    func waitUntilHumanAuthSuspends() async {
+        if pendingHumanAuthContinuation != nil {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waitingForHumanAuthEnterContinuation = continuation
+        }
+    }
+
+    func resumeSuspendedHumanAuth(with result: BiometricAuthResult) {
+        let continuation = pendingHumanAuthContinuation
+        pendingHumanAuthContinuation = nil
+        continuation?.resume(returning: result)
+    }
+
+    func authenticateHuman(reason: String) async -> BiometricAuthResult {
+        recordedHumanReasons.append(reason)
+        if suspendNextHumanAuth {
+            suspendNextHumanAuth = false
+            return await withCheckedContinuation { continuation in
+                pendingHumanAuthContinuation = continuation
+                waitingForHumanAuthEnterContinuation?.resume()
+                waitingForHumanAuthEnterContinuation = nil
+            }
+        }
+        return nextHumanAuthResult
+    }
 
     func setNextDecision(_ decision: ApprovalDecision) {
         nextDecision = decision
@@ -1764,5 +1814,103 @@ final class VaultActorTests: XCTestCase {
 
         let fallback = Vault.describeKeychainStatus(-25300)
         XCTAssertTrue(fallback.contains("-25300"))
+    }
+
+    func testRevealAndCopyRequireHumanAuthenticationAndAuditDeniedAttempts() async throws {
+        let gate = ControllableApprovalGate(humanAuthEnabled: true)
+        let harness = makeHarness(approvalGate: gate)
+        XCTAssertTrue(harness.vault.requiresHumanAuthenticationForReveal)
+
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("reveal-auth-pool"),
+                displayName: "OpenCode Pool",
+                accessPolicy: .autoApprove
+            )
+        )
+        let slot = try await harness.vault.addKey(
+            poolID: pool.id,
+            label: "Primary Key",
+            secret: try SecretMaterial("sk-auth-protected-111122223333")
+        )
+
+        // 1. Denied by user -> throws .approvalDenied(.userRejected), logs denied audit, never reveals.
+        await gate.setNextHumanAuthResult(.denied(.userRejected))
+        do {
+            _ = try await harness.vault.revealSecret(poolID: pool.id, keyID: slot.id, purpose: .reveal)
+            XCTFail("Expected .approvalDenied(.userRejected)")
+        } catch {
+            XCTAssertEqual(error, .approvalDenied(.userRejected))
+        }
+
+        // 2. Authentication unavailable on copy -> throws .approvalDenied(.authenticationUnavailable), logs denied audit.
+        await gate.setNextHumanAuthResult(.denied(.authenticationUnavailable("Biometrics unavailable")))
+        do {
+            _ = try await harness.vault.revealSecret(poolID: pool.id, keyID: slot.id, purpose: .copy)
+            XCTFail("Expected .approvalDenied(.authenticationUnavailable)")
+        } catch {
+            XCTAssertEqual(error, .approvalDenied(.authenticationUnavailable("Biometrics unavailable")))
+        }
+
+        // 3. Authenticated reveal and copy succeed with purpose-specific prompt reasons.
+        await gate.setNextHumanAuthResult(.authenticated)
+        let revealed = try await harness.vault.revealSecret(poolID: pool.id, keyID: slot.id, purpose: .reveal)
+        XCTAssertEqual(revealed.exposeUTF8(), "sk-auth-protected-111122223333")
+
+        let copied = try await harness.vault.revealSecret(poolID: pool.id, keyID: slot.id, purpose: .copy)
+        XCTAssertEqual(copied.exposeUTF8(), "sk-auth-protected-111122223333")
+
+        let reasons = await gate.recordedHumanReasons
+        XCTAssertEqual(reasons.count, 4)
+        XCTAssertEqual(reasons[0], "reveal the secret for 'Primary Key' in 'OpenCode Pool'")
+        XCTAssertEqual(reasons[1], "copy the secret for 'Primary Key' in 'OpenCode Pool'")
+        XCTAssertEqual(reasons[2], "reveal the secret for 'Primary Key' in 'OpenCode Pool'")
+        XCTAssertEqual(reasons[3], "copy the secret for 'Primary Key' in 'OpenCode Pool'")
+
+        let events = try await harness.vault.recentAuditEvents(poolID: pool.id)
+            .filter { $0.action == .secretRevealedInApp }
+        XCTAssertEqual(events.count, 4)
+        let outcomes = events.map { ($0.outcome, $0.detail) }
+        XCTAssertEqual(outcomes[0].0, .succeeded)
+        XCTAssertEqual(outcomes[0].1, "copy")
+        XCTAssertEqual(outcomes[1].0, .succeeded)
+        XCTAssertEqual(outcomes[1].1, "reveal")
+        XCTAssertEqual(outcomes[2].0, .denied)
+        XCTAssertEqual(outcomes[2].1, "copy_auth_unavailable")
+        XCTAssertEqual(outcomes[3].0, .denied)
+        XCTAssertEqual(outcomes[3].1, "reveal_auth_rejected")
+    }
+
+    func testRevealSecretThrowsKeyNotFoundIfKeyDeletedDuringAuthentication() async throws {
+        let gate = ControllableApprovalGate(humanAuthEnabled: true)
+        let harness = makeHarness(approvalGate: gate)
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("reveal-delete-race"),
+                displayName: "Race Pool",
+                accessPolicy: .autoApprove
+            )
+        )
+        let slot = try await harness.vault.addKey(
+            poolID: pool.id,
+            label: "Ephemeral",
+            secret: try SecretMaterial("sk-ephemeral-111122223333")
+        )
+
+        await gate.enableSuspendOnNextHumanAuth()
+        let revealTask = Task {
+            try await harness.vault.revealSecret(poolID: pool.id, keyID: slot.id, purpose: .reveal)
+        }
+        await gate.waitUntilHumanAuthSuspends()
+
+        try await harness.vault.deleteKey(poolID: pool.id, keyID: slot.id)
+        await gate.resumeSuspendedHumanAuth(with: .authenticated)
+
+        do {
+            _ = try await revealTask.value
+            XCTFail("Expected .keyNotFound after concurrent key deletion")
+        } catch let error as VaultError {
+            XCTAssertEqual(error, .keyNotFound(slot.id))
+        }
     }
 }
