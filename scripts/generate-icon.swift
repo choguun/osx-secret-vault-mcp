@@ -1,6 +1,8 @@
 #!/usr/bin/env swift
 
 import CoreGraphics
+import Darwin
+import Dispatch
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -189,7 +191,7 @@ func makeKeyholePath(centerY: CGFloat = 516) -> CGPath {
     return path
 }
 
-func renderIconImage(pixelSize: Int) -> CGImage {
+func renderIconImage(pixelSize: Int) throws -> CGImage {
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
     guard let ctx = CGContext(
@@ -201,8 +203,11 @@ func renderIconImage(pixelSize: Int) -> CGImage {
         space: colorSpace,
         bitmapInfo: bitmapInfo
     ) else {
-        fputs("error: failed to allocate graphics context for size \(pixelSize)\n", stderr)
-        exit(1)
+        throw NSError(
+            domain: "GenerateIcon",
+            code: 10,
+            userInfo: [NSLocalizedDescriptionKey: "Failed to allocate graphics context for size \(pixelSize)"]
+        )
     }
 
     ctx.setAllowsAntialiasing(true)
@@ -527,8 +532,11 @@ func renderIconImage(pixelSize: Int) -> CGImage {
     ctx.restoreGState()
 
     guard let image = ctx.makeImage() else {
-        fputs("error: failed to finalize icon image for size \(pixelSize)\n", stderr)
-        exit(1)
+        throw NSError(
+            domain: "GenerateIcon",
+            code: 11,
+            userInfo: [NSLocalizedDescriptionKey: "Failed to finalize icon image for size \(pixelSize)"]
+        )
     }
     return image
 }
@@ -555,9 +563,33 @@ let fileManager = FileManager.default
 let tempRoot = fileManager.temporaryDirectory
     .appendingPathComponent("secretvault-icon-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)", isDirectory: true)
 let iconsetURL = tempRoot.appendingPathComponent("AppIcon.iconset", isDirectory: true)
+let outputURL = URL(fileURLWithPath: options.outputPath).standardizedFileURL
+let tempOutputURL = outputURL
+    .deletingLastPathComponent()
+    .appendingPathComponent(
+        ".\(outputURL.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString).icns"
+    )
 
-defer {
+func cleanupTemp() {
     try? fileManager.removeItem(at: tempRoot)
+    try? fileManager.removeItem(at: tempOutputURL)
+}
+
+final class LockedBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ value: Data) {
+        lock.lock()
+        data = value
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
 }
 
 do {
@@ -582,7 +614,7 @@ do {
         if let cached = renderedCache[spec.pixels] {
             image = cached
         } else {
-            image = renderIconImage(pixelSize: spec.pixels)
+            image = try renderIconImage(pixelSize: spec.pixels)
             renderedCache[spec.pixels] = image
         }
         try writePNG(image, to: iconsetURL.appendingPathComponent(spec.filename))
@@ -590,32 +622,56 @@ do {
 
     if let previewPath = options.previewPNGPath {
         let previewURL = URL(fileURLWithPath: previewPath)
-        let previewImage = renderedCache[512] ?? renderIconImage(pixelSize: 512)
+        let previewImage: CGImage
+        if let cached = renderedCache[512] {
+            previewImage = cached
+        } else {
+            previewImage = try renderIconImage(pixelSize: 512)
+        }
         try writePNG(previewImage, to: previewURL)
     }
 
-    let outputURL = URL(fileURLWithPath: options.outputPath)
     try fileManager.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-    process.arguments = ["-c", "icns", iconsetURL.path, "-o", outputURL.path]
+    process.arguments = ["-c", "icns", iconsetURL.path, "-o", tempOutputURL.path]
     let stderrPipe = Pipe()
     process.standardError = stderrPipe
     try process.run()
+
+    let stderrBuffer = LockedBuffer()
+    let stderrDone = DispatchGroup()
+    stderrDone.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer { stderrDone.leave() }
+        stderrBuffer.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+    }
+
     process.waitUntilExit()
+    stderrDone.wait()
 
     guard process.terminationStatus == 0 else {
-        let errText = String(decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let errText = String(decoding: stderrBuffer.get(), as: UTF8.self)
+        cleanupTemp()
         fputs("error: iconutil failed (exit \(process.terminationStatus)): \(errText)\n", stderr)
         exit(1)
     }
 
+    guard Darwin.rename(tempOutputURL.path, outputURL.path) == 0 else {
+        let err = errno
+        cleanupTemp()
+        fputs("error: failed to replace \(outputURL.path): \(String(cString: strerror(err)))\n", stderr)
+        exit(1)
+    }
+
+    cleanupTemp()
     print("Generated icon: \(outputURL.path)")
     if let previewPath = options.previewPNGPath {
         print("Generated preview: \(previewPath)")
     }
 } catch {
+    cleanupTemp()
     fputs("error: \(error.localizedDescription)\n", stderr)
     exit(1)
 }

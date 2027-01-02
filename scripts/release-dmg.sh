@@ -10,6 +10,7 @@ UNIVERSAL=0
 SIGN_IDENTITY=""
 EXPLICIT_SIGN_IDENTITY=0
 AUTO_SIGN=0
+REQUIRE_SIGNED=0
 NOTARIZE_PROFILE=""
 
 resolve_identity_hash_for_authority() {
@@ -65,6 +66,10 @@ while [[ $# -gt 0 ]]; do
             AUTO_SIGN=1
             shift
             ;;
+        --require-signed)
+            REQUIRE_SIGNED=1
+            shift
+            ;;
         --notarize-profile)
             if [[ $# -lt 2 || -z "$2" ]]; then
                 echo "error: --notarize-profile requires a keychain profile name" >&2
@@ -75,7 +80,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             cat <<'EOF'
-Usage: scripts/release-dmg.sh [--output <path/SecretVault.dmg>] [--app-output <path/SecretVault.app>] [--universal] [--sign-identity <id> | --auto-sign] [--notarize-profile <keychain-profile>]
+Usage: scripts/release-dmg.sh [--output <path/SecretVault.dmg>] [--app-output <path/SecretVault.app>] [--universal] [--sign-identity <id> | --auto-sign] [--require-signed] [--notarize-profile <keychain-profile>]
 
 Builds a release SecretVault.app bundle, packages it into a compressed UDZO
 disk image with an Applications symlink, signs the DMG when a non-ad-hoc
@@ -125,6 +130,11 @@ if [[ "$OUTPUT_DMG" != /* ]]; then
     OUTPUT_DMG="$PWD/$OUTPUT_DMG"
 fi
 
+if [[ -d "$OUTPUT_DMG" ]]; then
+    echo "error: --output points to an existing directory: $OUTPUT_DMG" >&2
+    exit 2
+fi
+
 if [[ -n "$APP_OUTPUT" && "$APP_OUTPUT" != /* ]]; then
     APP_OUTPUT="$PWD/$APP_OUTPUT"
 fi
@@ -133,8 +143,16 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/secretvault-release-dmg.XXXXXX")"
 STAGE_DIR="$WORK_DIR/dmg-stage"
 BUILT_APP="$WORK_DIR/SecretVault.app"
 STAGED_DMG="$WORK_DIR/SecretVault.dmg"
+APP_STAGE=""
+DMG_STAGE=""
 cleanup() {
     rm -rf "$WORK_DIR"
+    if [[ -n "$APP_STAGE" ]]; then
+        rm -rf "$APP_STAGE"
+    fi
+    if [[ -n "$DMG_STAGE" ]]; then
+        rm -f "$DMG_STAGE"
+    fi
 }
 trap cleanup EXIT
 
@@ -146,6 +164,9 @@ if [[ "$AUTO_SIGN" -eq 1 ]]; then
     BUNDLE_ARGS+=(--auto-sign)
 elif [[ "$EXPLICIT_SIGN_IDENTITY" -eq 1 ]]; then
     BUNDLE_ARGS+=(--sign-identity "$SIGN_IDENTITY")
+fi
+if [[ "$REQUIRE_SIGNED" -eq 1 ]]; then
+    BUNDLE_ARGS+=(--require-signed)
 fi
 
 "$SCRIPT_DIR/bundle-app.sh" "${BUNDLE_ARGS[@]}"
@@ -159,8 +180,12 @@ fi
 LEAF_AUTHORITY="$(sed -nE '/^Authority=/{s/^Authority=//p;q;}' <<<"$CODESIGN_INFO")"
 
 if [[ -n "$NOTARIZE_PROFILE" ]]; then
-    if [[ "$IS_ADHOC" -eq 1 || -z "$LEAF_AUTHORITY" ]]; then
+    if [[ "$IS_ADHOC" -eq 1 ]]; then
         echo "error: --notarize-profile requires a Developer ID Application signing identity (detected: ad-hoc)" >&2
+        exit 1
+    fi
+    if [[ -z "$LEAF_AUTHORITY" ]]; then
+        echo "error: --notarize-profile requires a Developer ID Application signing identity (detected: none)" >&2
         exit 1
     fi
     if [[ "$LEAF_AUTHORITY" != "Developer ID Application:"* ]]; then
@@ -214,24 +239,59 @@ fi
 if [[ -n "$APP_OUTPUT" ]]; then
     APP_PARENT="$(dirname "$APP_OUTPUT")"
     mkdir -p "$APP_PARENT"
-    APP_PARENT="$(cd "$APP_PARENT" && pwd)"
+    APP_PARENT="$(cd "$APP_PARENT" && pwd -P)"
+    APP_BASENAME="$(basename "$APP_OUTPUT")"
     if [[ "$APP_PARENT" == "/" ]]; then
-        APP_OUTPUT="/$(basename "$APP_OUTPUT")"
+        APP_OUTPUT="/$APP_BASENAME"
     else
-        APP_OUTPUT="$APP_PARENT/$(basename "$APP_OUTPUT")"
+        APP_OUTPUT="$APP_PARENT/$APP_BASENAME"
     fi
-    rm -rf "$APP_OUTPUT"
-    mv "$BUILT_APP" "$APP_OUTPUT"
+    APP_STAGE="$APP_PARENT/.$APP_BASENAME.staging.$$"
+    APP_BACKUP="$APP_PARENT/.$APP_BASENAME.backup.$$"
+    rm -rf "$APP_STAGE" "$APP_BACKUP"
+    ditto "$BUILT_APP" "$APP_STAGE"
+    codesign --verify --deep --strict "$APP_STAGE"
+    if [[ -e "$APP_OUTPUT" || -L "$APP_OUTPUT" ]]; then
+        mv "$APP_OUTPUT" "$APP_BACKUP"
+    fi
+    if ! mv "$APP_STAGE" "$APP_OUTPUT"; then
+        if [[ -e "$APP_BACKUP" || -L "$APP_BACKUP" ]]; then
+            mv "$APP_BACKUP" "$APP_OUTPUT" || true
+        fi
+        echo "error: failed to publish app bundle to $APP_OUTPUT" >&2
+        exit 1
+    fi
+    if ! codesign --verify --deep --strict "$APP_OUTPUT"; then
+        rm -rf "$APP_OUTPUT"
+        if [[ -e "$APP_BACKUP" || -L "$APP_BACKUP" ]]; then
+            mv "$APP_BACKUP" "$APP_OUTPUT" || true
+        fi
+        echo "error: signature verification failed for published app bundle $APP_OUTPUT" >&2
+        exit 1
+    fi
+    rm -rf "$APP_BACKUP"
 fi
 
 DMG_PARENT="$(dirname "$OUTPUT_DMG")"
 mkdir -p "$DMG_PARENT"
-DMG_PARENT="$(cd "$DMG_PARENT" && pwd)"
+DMG_PARENT="$(cd "$DMG_PARENT" && pwd -P)"
+DMG_BASENAME="$(basename "$OUTPUT_DMG")"
 if [[ "$DMG_PARENT" == "/" ]]; then
-    OUTPUT_DMG="/$(basename "$OUTPUT_DMG")"
+    OUTPUT_DMG="/$DMG_BASENAME"
 else
-    OUTPUT_DMG="$DMG_PARENT/$(basename "$OUTPUT_DMG")"
+    OUTPUT_DMG="$DMG_PARENT/$DMG_BASENAME"
 fi
-mv -f "$STAGED_DMG" "$OUTPUT_DMG"
+if [[ -d "$OUTPUT_DMG" ]]; then
+    echo "error: --output points to an existing directory: $OUTPUT_DMG" >&2
+    exit 2
+fi
+DMG_STAGE="$DMG_PARENT/.$DMG_BASENAME.staging.$$"
+rm -f "$DMG_STAGE"
+cp -p "$STAGED_DMG" "$DMG_STAGE"
+mv -f "$DMG_STAGE" "$OUTPUT_DMG"
+
+SHA_LINE="$(shasum -a 256 "$OUTPUT_DMG")"
+DMG_SHA256="${SHA_LINE%% *}"
 
 echo "Packaged DMG: $OUTPUT_DMG (universal=$UNIVERSAL, identity=$RESOLVED_IDENTITY, notarized=$([[ -n "$NOTARIZE_PROFILE" ]] && echo yes || echo no))"
+echo "SHA-256: $DMG_SHA256"

@@ -10,6 +10,7 @@ OUTPUT_APP="$REPO_ROOT/.build/SecretVault.app"
 SIGN_IDENTITY="-"
 EXPLICIT_SIGN_IDENTITY=0
 AUTO_SIGN=0
+REQUIRE_SIGNED=0
 
 detect_signing_identity() {
     local identities line hash name dev_id_hash="" apple_dev_hash=""
@@ -69,9 +70,13 @@ while [[ $# -gt 0 ]]; do
             AUTO_SIGN=1
             shift
             ;;
+        --require-signed)
+            REQUIRE_SIGNED=1
+            shift
+            ;;
         -h|--help)
             cat <<'EOF'
-Usage: scripts/bundle-app.sh [--release] [--universal] [--output <path/SecretVault.app>] [--sign-identity <identity> | --auto-sign]
+Usage: scripts/bundle-app.sh [--release] [--universal] [--output <path/SecretVault.app>] [--sign-identity <identity> | --auto-sign] [--require-signed]
 EOF
             exit 0
             ;;
@@ -108,6 +113,11 @@ if [[ "$AUTO_SIGN" -eq 1 ]]; then
         echo 'warning: no valid Developer ID Application or Apple Development signing identity found; falling back to ad-hoc signing ("-")' >&2
         SIGN_IDENTITY="-"
     fi
+fi
+
+if [[ "$REQUIRE_SIGNED" -eq 1 && "$SIGN_IDENTITY" == "-" ]]; then
+    echo 'error: --require-signed requires a non-ad-hoc signing identity (resolved to "-")' >&2
+    exit 1
 fi
 
 cd "$REPO_ROOT"

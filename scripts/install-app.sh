@@ -6,7 +6,9 @@ DEST_DIR="/Applications"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 EXPLICIT_SIGN_IDENTITY=0
 AUTO_SIGN=0
+REQUIRE_SIGNED=0
 UNIVERSAL=0
+NO_RESTART=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -31,16 +33,28 @@ while [[ $# -gt 0 ]]; do
             AUTO_SIGN=1
             shift
             ;;
+        --require-signed)
+            REQUIRE_SIGNED=1
+            shift
+            ;;
         --universal)
             UNIVERSAL=1
             shift
             ;;
+        --no-restart)
+            NO_RESTART=1
+            shift
+            ;;
         -h|--help)
             cat <<'EOF'
-Usage: scripts/install-app.sh [--dest <dir>] [--universal] [--sign-identity <identity> | --auto-sign]
+Usage: scripts/install-app.sh [--dest <dir>] [--universal] [--sign-identity <identity> | --auto-sign] [--require-signed] [--no-restart]
 
 Builds a release SecretVault.app bundle, signs it, and installs it atomically
 into <dest>/SecretVault.app (default: /Applications/SecretVault.app).
+
+By default, if SecretVault is running from <dest>/SecretVault.app, it receives
+SIGTERM before the swap and relaunches in the background afterward. Pass
+--no-restart to skip stopping and relaunching the running app.
 
 Environment:
   CODESIGN_IDENTITY  Default signing identity when --sign-identity and --auto-sign
@@ -87,12 +101,50 @@ if [[ "$AUTO_SIGN" -eq 1 ]]; then
 else
     BUNDLE_ARGS+=(--sign-identity "$SIGN_IDENTITY")
 fi
+if [[ "$REQUIRE_SIGNED" -eq 1 ]]; then
+    BUNDLE_ARGS+=(--require-signed)
+fi
 
 "$SCRIPT_DIR/bundle-app.sh" "${BUNDLE_ARGS[@]}"
 
 rm -rf "$DEST_STAGING" "$DEST_BACKUP"
 ditto "$STAGED_APP" "$DEST_STAGING"
 codesign --verify --deep --strict "$DEST_STAGING"
+
+TARGET_EXEC="$TARGET_APP/Contents/MacOS/SecretVault"
+RUNNING_PIDS=()
+WAS_RUNNING=0
+if [[ "$NO_RESTART" -eq 0 ]]; then
+    PS_OUTPUT="$(ps -ax -o pid= -o comm= 2>/dev/null || true)"
+    while IFS= read -r ps_line; do
+        trimmed="${ps_line#"${ps_line%%[![:space:]]*}"}"
+        [[ -z "$trimmed" ]] && continue
+        pid="${trimmed%%[[:space:]]*}"
+        rest="${trimmed#"$pid"}"
+        comm="${rest#"${rest%%[![:space:]]*}"}"
+        if [[ "$comm" == "$TARGET_EXEC" ]]; then
+            RUNNING_PIDS+=("$pid")
+        fi
+    done <<<"$PS_OUTPUT"
+
+    if [[ "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
+        WAS_RUNNING=1
+        kill -TERM "${RUNNING_PIDS[@]}" 2>/dev/null || true
+        for ((wait_step = 0; wait_step < 50; wait_step++)); do
+            still_alive=0
+            for pid in "${RUNNING_PIDS[@]}"; do
+                if kill -0 "$pid" 2>/dev/null; then
+                    still_alive=1
+                    break
+                fi
+            done
+            if [[ "$still_alive" -eq 0 ]]; then
+                break
+            fi
+            sleep 0.1
+        done
+    fi
+fi
 
 if [[ -e "$TARGET_APP" || -L "$TARGET_APP" ]]; then
     mv "$TARGET_APP" "$DEST_BACKUP"
@@ -106,8 +158,25 @@ if ! mv "$DEST_STAGING" "$TARGET_APP"; then
     exit 1
 fi
 
+if ! codesign --verify --deep --strict "$TARGET_APP"; then
+    rm -rf "$TARGET_APP"
+    if [[ -e "$DEST_BACKUP" || -L "$DEST_BACKUP" ]]; then
+        mv "$DEST_BACKUP" "$TARGET_APP" || true
+    fi
+    echo "error: post-install signature verification failed for $TARGET_APP; restored previous bundle" >&2
+    exit 1
+fi
+
 rm -rf "$DEST_BACKUP"
-codesign --verify --deep --strict "$TARGET_APP"
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
+fi
+
+if [[ "$WAS_RUNNING" -eq 1 && "$NO_RESTART" -eq 0 ]]; then
+    open -g -a "$TARGET_APP" --args --background
+fi
 
 CODESIGN_INFO="$(codesign -dvv "$TARGET_APP" 2>&1)"
 IS_ADHOC=0
