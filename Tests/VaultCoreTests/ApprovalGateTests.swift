@@ -1265,35 +1265,60 @@ final class ApprovalGateTests: XCTestCase {
         XCTAssertEqual(promptIDs.count, 2)
         XCTAssertNotEqual(promptIDs[0], promptIDs[1])
 
-        actor FirstEntryLatch {
-            private var entered = false
-            private var waiters: [CheckedContinuation<Void, Never>] = []
+        actor CancelRaceLatch {
+            private var callCount = 0
+            private var firstEntered = false
+            private var firstReleased = false
+            private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
-            func signal() {
-                entered = true
-                let list = waiters
-                waiters.removeAll()
-                for waiter in list {
+            func handleConfirm() async -> ApprovalConfirmationDecision {
+                callCount += 1
+                guard callCount == 1 else {
+                    return .approveForSession
+                }
+                firstEntered = true
+                let waiters = entryWaiters
+                entryWaiters.removeAll()
+                for waiter in waiters {
                     waiter.resume()
+                }
+                return await withTaskCancellationHandler {
+                    await waitForFirstRelease()
+                    return .approveForSession
+                } onCancel: {
+                    Task { await self.releaseFirst() }
                 }
             }
 
-            func wait() async {
-                if entered { return }
-                await withCheckedContinuation { waiters.append($0) }
+            private func waitForFirstRelease() async {
+                if firstReleased { return }
+                await withCheckedContinuation { releaseWaiters.append($0) }
+            }
+
+            func waitForFirstEntry() async {
+                if firstEntered { return }
+                await withCheckedContinuation { entryWaiters.append($0) }
+            }
+
+            func releaseFirst() {
+                firstReleased = true
+                let waiters = releaseWaiters
+                releaseWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
             }
         }
 
         for iteration in 0..<25 {
-            let latch = FirstEntryLatch()
+            let latch = CancelRaceLatch()
             let raceGate = LocalAuthApprovalGate(
                 clock: clock,
                 promptTimeout: .seconds(5),
                 biometricEnabled: false,
                 confirmHandler: { _ in
-                    await latch.signal()
-                    try? await Task.sleep(for: .milliseconds(5))
-                    return .approveForSession
+                    await latch.handleConfirm()
                 }
             )
             let raceRequest = try makeRequest(
@@ -1304,12 +1329,13 @@ final class ApprovalGateTests: XCTestCase {
             )
 
             let caller1 = Task { await raceGate.authorize(raceRequest) }
-            await latch.wait()
+            await latch.waitForFirstEntry()
 
             caller1.cancel()
             let caller2 = Task { await raceGate.authorize(raceRequest) }
 
             let raceDecision1 = await caller1.value
+            await latch.releaseFirst()
             let raceDecision2 = await caller2.value
             XCTAssertEqual(raceDecision1, .denied(.userRejected))
             guard case .approvedByUser(let raceSession) = raceDecision2, raceSession != nil else {

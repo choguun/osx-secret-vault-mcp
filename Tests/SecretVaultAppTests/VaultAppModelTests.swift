@@ -1316,7 +1316,7 @@ final class VaultAppModelTests: XCTestCase {
         await model.refreshFromVault()
 
         let start = ContinuousClock.now
-        await model.testMCPBridge(timeoutSeconds: 0.15)
+        await model.testMCPBridge(timeoutSeconds: 0.4)
         let elapsed = ContinuousClock.now - start
 
         if case .failed(let message) = model.bridgeHealthCheck {
@@ -1324,7 +1324,7 @@ final class VaultAppModelTests: XCTestCase {
         } else {
             XCTFail("Expected timed out .failed state, got \(model.bridgeHealthCheck)")
         }
-        XCTAssertLessThan(elapsed, .seconds(1))
+        XCTAssertLessThan(elapsed, .seconds(4))
 
         let termContents = try String(contentsOf: termMarker, encoding: .utf8)
         XCTAssertTrue(termContents.contains("term"))

@@ -33,8 +33,17 @@ public struct PoolDetailView: View {
         pool.slots.filter { PoolStateMachine.isEligible($0, at: model.displayNow) }.count
     }
 
-    private func modalID(_ suffix: String) -> String {
-        "poolDetail.\(pool.id.rawValue.uuidString).\(suffix)"
+    private func modalID(_ suffix: String, for poolID: PoolID? = nil) -> String {
+        let resolvedID = poolID ?? pool.id
+        return "poolDetail.\(resolvedID.rawValue.uuidString).\(suffix)"
+    }
+
+    private func clearChildModals(for poolID: PoolID) {
+        model.setChildModalActive(modalID("editPool", for: poolID), isActive: false)
+        model.setChildModalActive(modalID("addKey", for: poolID), isActive: false)
+        model.setChildModalActive(modalID("editSlot", for: poolID), isActive: false)
+        model.setChildModalActive(modalID("deletePool", for: poolID), isActive: false)
+        model.setChildModalActive(modalID("deleteKey", for: poolID), isActive: false)
     }
 
     public var body: some View {
@@ -110,12 +119,16 @@ public struct PoolDetailView: View {
         .onChange(of: keyPendingDeletion != nil) { _, isActive in
             model.setChildModalActive(modalID("deleteKey"), isActive: isActive)
         }
+        .onChange(of: pool.id) { oldID, _ in
+            clearChildModals(for: oldID)
+            showingEditPool = false
+            showingAddKey = false
+            editingSlot = nil
+            confirmingDeletePool = false
+            keyPendingDeletion = nil
+        }
         .onDisappear {
-            model.setChildModalActive(modalID("editPool"), isActive: false)
-            model.setChildModalActive(modalID("addKey"), isActive: false)
-            model.setChildModalActive(modalID("editSlot"), isActive: false)
-            model.setChildModalActive(modalID("deletePool"), isActive: false)
-            model.setChildModalActive(modalID("deleteKey"), isActive: false)
+            clearChildModals(for: pool.id)
         }
     }
 

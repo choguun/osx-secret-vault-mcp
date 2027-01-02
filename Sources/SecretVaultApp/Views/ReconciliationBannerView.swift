@@ -131,10 +131,14 @@ public struct ReconciliationBannerView: View {
             } message: {
                 Text("Permanently remove \(orphanIDs.count) unreferenced \(orphanIDs.count == 1 ? "entry" : "entries") from the macOS Login Keychain. Referenced pool keys are not affected.")
             }
+            .onAppear {
+                model.setChildModalActive(Self.orphanCleanupModalID, isActive: confirmingOrphanCleanup)
+            }
             .onChange(of: confirmingOrphanCleanup) { _, isActive in
                 model.setChildModalActive(Self.orphanCleanupModalID, isActive: isActive)
             }
             .onDisappear {
+                confirmingOrphanCleanup = false
                 model.setChildModalActive(Self.orphanCleanupModalID, isActive: false)
             }
         }
