@@ -128,6 +128,23 @@ Add the server block to `~/.gemini/antigravity/mcp_config.json`.
 }
 ```
 
+### OpenCode v2 and T3 Code workflows
+
+OpenCode v2.7.0 stores provider credentials in its shared SQLite database (`~/.local/share/opencode/opencode.db`) rather than reloading `auth.json` or `.env` files. Running `scripts/opencode-vault-sync.mjs` fetches the active key from `secret-vault-mcp`, pipes it over `stdin` to `opencode auth import --standalone`, activates it with `opencode auth switch --standalone`, and prunes prior `sv-<pool>-*` entries via `opencode auth logout --standalone` while leaving manually added `cred_*` accounts intact. Already-running `opencode serve` instances read the switched credential on their next request without a restart or server password.
+
+```bash
+# Sync the active key from Secret Vault into OpenCode v2 SQLite
+scripts/opencode-vault-sync.mjs sync --pool opencode-pool-key
+
+# Report quota exhaustion and hot-swap to the next healthy key
+scripts/opencode-vault-sync.mjs rotate --pool opencode-pool-key --key-id "<key-uuid>" --epoch 1 --reason rate_limit_429
+
+# Inspect pool readiness without modifying OpenCode credentials
+scripts/opencode-vault-sync.mjs status --pool opencode-pool-key
+```
+
+The script serializes concurrent callers under `~/.t3-swarm/opencode-vault-sync.lock`, emits only sanitized lease metadata (`keyId`, `label`, `fingerprint`, `epoch`, `credentialId`) to `stdout` so T3 Code workflow journals never store raw secrets, and returns structured JSON for `pool_exhausted` and `circuit_breaker_open` responses. Note that OpenCode requires the active key to reside inside `~/.local/share/opencode/opencode.db` so `opencode serve` can authenticate outbound requests; pruning limits SQLite exposure to the single active key per pool.
+
 ## Manage runtime behavior
 
 Secret Vault includes five operational controls in the desktop UI.
