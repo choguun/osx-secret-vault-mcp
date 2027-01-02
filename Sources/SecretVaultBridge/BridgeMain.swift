@@ -385,7 +385,8 @@ struct BridgeMain {
     private static func launchAppInBackground(bundlePath: String) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-g", "-a", bundlePath]
+        process.arguments = ["-g", "-a", bundlePath, "--args", "--background"]
+        process.environment = sanitizedLaunchEnvironment()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -408,6 +409,19 @@ struct BridgeMain {
             return "/usr/bin/open exited with status \(process.terminationStatus)"
         }
         return nil
+    }
+
+    private static func sanitizedLaunchEnvironment() -> [String: String] {
+        let current = ProcessInfo.processInfo.environment
+        var sanitized: [String: String] = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        ]
+        for key in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
+            if let value = current[key], !value.isEmpty {
+                sanitized[key] = value
+            }
+        }
+        return sanitized
     }
 
     private static func runFullDuplexRelay(socketFD: Int32) -> Int32 {

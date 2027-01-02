@@ -21,6 +21,7 @@ public struct MCPSetupView: View {
                 serverStatusCard
                 connectedPeersCard
                 ActiveSessionsSectionView(model: model)
+                launchAtLoginCard
                 backupCard
                 clientSnippetCard
             }
@@ -186,6 +187,80 @@ public struct MCPSetupView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
         )
+    }
+
+    private var launchAtLoginBinding: Binding<Bool> {
+        Binding(
+            get: {
+                model.loginItemStatus == .enabled || model.loginItemStatus == .requiresApproval
+            },
+            set: { newValue in
+                model.setLaunchAtLogin(newValue)
+            }
+        )
+    }
+
+    private var launchAtLoginCard: some View {
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Launch at Login")
+                                .font(.headline)
+                            launchAtLoginStatusPill
+                        }
+                        Text(launchAtLoginDescription)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("Launch at Login", isOn: launchAtLoginBinding)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(model.loginItemStatus == .unavailable)
+                }
+
+                if model.loginItemStatus == .requiresApproval {
+                    HStack {
+                        Button {
+                            model.openLoginItemsSettings()
+                        } label: {
+                            Label("Open System Settings", systemImage: "gearshape")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                }
+            }
+        }
+    }
+
+    private var launchAtLoginStatusPill: some View {
+        switch model.loginItemStatus {
+        case .enabled:
+            return StatusPill(text: "Enabled", tint: .green, systemImage: "checkmark.circle.fill")
+        case .notRegistered, .notFound:
+            return StatusPill(text: "Off", tint: .secondary, systemImage: "power")
+        case .requiresApproval:
+            return StatusPill(text: "Approval Required", tint: .orange, systemImage: "exclamationmark.triangle.fill")
+        case .unavailable:
+            return StatusPill(text: "App Bundle Required", tint: .secondary, systemImage: "app.dashed")
+        }
+    }
+
+    private var launchAtLoginDescription: String {
+        switch model.loginItemStatus {
+        case .enabled, .notRegistered, .notFound:
+            return "Start Secret Vault automatically when you log in to macOS so coding agents connect without delay."
+        case .requiresApproval:
+            return "Secret Vault is registered as a login item and waits for approval in System Settings > General > Login Items & Extensions."
+        case .unavailable:
+            return "Install SecretVault.app (for example with scripts/install-app.sh) and launch the installed app bundle to enable Launch at Login."
+        }
     }
 
     private var backupCard: some View {

@@ -383,6 +383,81 @@ final class SecretVaultBridgeTests: XCTestCase {
         }
     }
 
+    func testAutoLaunchPassesBackgroundArgAndDoesNotForwardAgentEnvironment() throws {
+        let bridgePath = try locateBridgeExecutable()
+        let (dir, socketPath, _) = try makeWorkspace()
+        let runDir = dir.appendingPathComponent("run", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: runDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        XCTAssertEqual(chmod(runDir.path, 0o700), 0)
+
+        let uniqueSuffix = String(UUID().uuidString.lowercased().prefix(8))
+        let fakeBundle = dir.appendingPathComponent("ProbeVault-\(uniqueSuffix).app", isDirectory: true)
+        let macOSDir = fakeBundle.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>CFBundleExecutable</key>
+            <string>ProbeVault</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.choguun.osx-secret-vault-mcp.test-probe.\(uniqueSuffix)</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+        </dict>
+        </plist>
+        """
+        try Data(infoPlist.utf8).write(to: fakeBundle.appendingPathComponent("Contents/Info.plist"))
+
+        let argsOutput = dir.appendingPathComponent("received-args.txt")
+        let envOutput = dir.appendingPathComponent("received-env.txt")
+        let launcherScript = """
+        #!/bin/sh
+        printf '%s\\n' "$@" > "\(argsOutput.path)"
+        env > "\(envOutput.path)"
+        """
+        let executableURL = macOSDir.appendingPathComponent("ProbeVault")
+        try Data(launcherScript.utf8).write(to: executableURL)
+        XCTAssertEqual(chmod(executableURL.path, 0o755), 0)
+
+        let result = try Self.runBridge(
+            bridgePath: bridgePath,
+            arguments: [
+                "--socket", socketPath.rawValue,
+                "--app-bundle", fakeBundle.path,
+                "--connect-timeout", "0.8",
+            ],
+            stdinPayload: Data(),
+            extraEnvironment: [
+                "SECRET_VAULT_AGENT_CANARY": "must-not-leak",
+                "SECRET_VAULT_APP_SUPPORT": "/tmp/spoofed-support",
+            ]
+        )
+
+        XCTAssertNotEqual(result.exitCode, 0)
+        XCTAssertTrue(result.stdoutText.isEmpty)
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while !FileManager.default.fileExists(atPath: envOutput.path) && Date() < deadline {
+            usleep(25_000)
+        }
+
+        let receivedArgs = try String(contentsOf: argsOutput, encoding: .utf8)
+            .split(separator: "\n")
+            .map(String.init)
+        XCTAssertEqual(receivedArgs, ["--background"])
+
+        let receivedEnv = try String(contentsOf: envOutput, encoding: .utf8)
+        XCTAssertFalse(receivedEnv.contains("SECRET_VAULT_AGENT_CANARY"))
+        XCTAssertFalse(receivedEnv.contains("SECRET_VAULT_APP_SUPPORT"))
+    }
+
     private struct BridgeRunResult {
         let exitCode: Int32
         let stdoutText: String
@@ -392,11 +467,19 @@ final class SecretVaultBridgeTests: XCTestCase {
     private static func runBridge(
         bridgePath: AbsoluteFilePath,
         arguments: [String],
-        stdinPayload: Data
+        stdinPayload: Data,
+        extraEnvironment: [String: String] = [:]
     ) throws -> BridgeRunResult {
         let process = Process()
         process.executableURL = bridgePath.fileURL
         process.arguments = arguments
+        if !extraEnvironment.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (key, value) in extraEnvironment {
+                env[key] = value
+            }
+            process.environment = env
+        }
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()

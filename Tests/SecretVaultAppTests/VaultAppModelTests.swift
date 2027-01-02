@@ -73,6 +73,53 @@ private final class MutableClock: @unchecked Sendable {
     }
 }
 
+private final class MockLoginItemManager: LoginItemManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedStatus: LoginItemStatus
+    var nextStatusOnEnable: LoginItemStatus = .enabled
+    var nextStatusOnDisable: LoginItemStatus = .notRegistered
+    var nextError: Error?
+    private(set) var setEnabledCalls: [Bool] = []
+    private(set) var openSettingsCallCount = 0
+
+    init(initialStatus: LoginItemStatus = .notRegistered) {
+        self.storedStatus = initialStatus
+    }
+
+    func setStatus(_ status: LoginItemStatus) {
+        lock.lock()
+        storedStatus = status
+        lock.unlock()
+    }
+
+    func currentStatus() -> LoginItemStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedStatus
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        lock.lock()
+        setEnabledCalls.append(enabled)
+        let error = nextError
+        nextError = nil
+        if error == nil {
+            storedStatus = enabled ? nextStatusOnEnable : nextStatusOnDisable
+        }
+        lock.unlock()
+        if let error {
+            throw error
+        }
+    }
+
+    func openSystemSettings() {
+        lock.lock()
+        openSettingsCallCount += 1
+        lock.unlock()
+    }
+}
+
+#if DEBUG
 @MainActor
 private final class StubDriverHostDelegate: TestDriverHostDelegate {
     func driverMainWindowIsVisible() -> Bool { false }
@@ -80,6 +127,7 @@ private final class StubDriverHostDelegate: TestDriverHostDelegate {
     func driverOpenMainWindow() {}
     func driverRequestQuit() {}
 }
+#endif
 
 @MainActor
 final class VaultAppModelTests: XCTestCase {
@@ -781,11 +829,179 @@ final class VaultAppModelTests: XCTestCase {
         XCTAssertEqual(parsed.keychainService, "com.example.svc")
         XCTAssertEqual(parsed.socketPath, "/tmp/sv-test.sock")
         XCTAssertTrue(parsed.background)
-        XCTAssertEqual(parsed.testDriverSocketPath, "/tmp/sv-driver.sock")
         XCTAssertEqual(parsed.revealTTLSeconds, 3.5)
         XCTAssertEqual(parsed.clipboardTTLSeconds, 12)
+#if DEBUG
+        XCTAssertEqual(parsed.testDriverSocketPath, "/tmp/sv-driver.sock")
+        XCTAssertTrue(parsed.isTestDriverActive)
+#else
+        XCTAssertFalse(parsed.isTestDriverActive)
+#endif
     }
 
+    func testLaunchOptionsBackgroundAndEffectiveSecurityDefaults() {
+        let defaultOptions = LaunchOptions.parse(arguments: [], environment: [:])
+        XCTAssertFalse(defaultOptions.background)
+        XCTAssertFalse(defaultOptions.isTestDriverActive)
+        XCTAssertTrue(defaultOptions.effectiveBiometricEnabled)
+        XCTAssertEqual(
+            defaultOptions.effectiveApprovalTimeoutSeconds,
+            LaunchOptions.defaultApprovalTimeoutSeconds
+        )
+
+        let backgroundFlag = LaunchOptions.parse(arguments: ["--background"], environment: [:])
+        XCTAssertTrue(backgroundFlag.background)
+        XCTAssertFalse(backgroundFlag.isTestDriverActive)
+        XCTAssertTrue(backgroundFlag.effectiveBiometricEnabled)
+        XCTAssertEqual(backgroundFlag.effectiveApprovalTimeoutSeconds, 60)
+
+        let backgroundEnv = LaunchOptions.parse(
+            arguments: [],
+            environment: ["SECRET_VAULT_BACKGROUND": "1"]
+        )
+        XCTAssertTrue(backgroundEnv.background)
+
+        let unguardedOverrides = LaunchOptions.parse(
+            arguments: ["--simulate-touch-id", "--approval-timeout-seconds", "5"],
+            environment: [:]
+        )
+        XCTAssertFalse(unguardedOverrides.isTestDriverActive)
+        XCTAssertTrue(unguardedOverrides.effectiveBiometricEnabled)
+        XCTAssertEqual(unguardedOverrides.effectiveApprovalTimeoutSeconds, 60)
+
+#if DEBUG
+        let driverOverrides = LaunchOptions.parse(
+            arguments: [
+                "--test-driver-socket", "/tmp/sv-driver.sock",
+                "--simulate-touch-id",
+                "--approval-timeout-seconds", "12",
+            ],
+            environment: [:]
+        )
+        XCTAssertTrue(driverOverrides.isTestDriverActive)
+        XCTAssertFalse(driverOverrides.effectiveBiometricEnabled)
+        XCTAssertEqual(driverOverrides.effectiveApprovalTimeoutSeconds, 12)
+#endif
+    }
+
+    func testLaunchAtLoginManagerFlowErrorHandlingAndActiveRefresh() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let center = NotificationCenter()
+        let mockManager = MockLoginItemManager(initialStatus: .notRegistered)
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver()),
+            loginItemManager: mockManager,
+            notificationCenter: center
+        )
+        model.startObserving()
+        defer { model.stopObserving() }
+
+        XCTAssertEqual(model.loginItemStatus, .notRegistered)
+
+        model.setLaunchAtLogin(true)
+        XCTAssertEqual(mockManager.setEnabledCalls, [true])
+        XCTAssertEqual(model.loginItemStatus, .enabled)
+        XCTAssertNil(model.bannerError)
+        XCTAssertEqual(model.statusMessage, "Launch at Login enabled.")
+
+        model.setLaunchAtLogin(false)
+        XCTAssertEqual(mockManager.setEnabledCalls, [true, false])
+        XCTAssertEqual(model.loginItemStatus, .notRegistered)
+        XCTAssertNil(model.bannerError)
+        XCTAssertEqual(model.statusMessage, "Launch at Login disabled.")
+
+        mockManager.nextStatusOnEnable = .requiresApproval
+        model.setLaunchAtLogin(true)
+        XCTAssertEqual(model.loginItemStatus, .requiresApproval)
+        XCTAssertNil(model.bannerError)
+        XCTAssertTrue(model.statusMessage?.contains("System Settings") == true)
+
+        model.openLoginItemsSettings()
+        XCTAssertEqual(mockManager.openSettingsCallCount, 1)
+
+        mockManager.setStatus(.enabled)
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.loginItemStatus, .enabled)
+
+        mockManager.nextError = LoginItemError.appBundleRequired
+        model.setLaunchAtLogin(false)
+        XCTAssertTrue(model.bannerError?.contains("SecretVault.app") == true)
+        XCTAssertEqual(model.loginItemStatus, .enabled)
+
+        let nonBundleManager = SMAppServiceLoginItemManager(isRunningInAppBundle: { false })
+        XCTAssertEqual(nonBundleManager.currentStatus(), .unavailable)
+        XCTAssertThrowsError(try nonBundleManager.setEnabled(true)) { error in
+            XCTAssertEqual(error as? LoginItemError, .appBundleRequired)
+        }
+    }
+
+    func testReopenNotificationObserverScopesByAppSupportPathAndStopsCleanly() async throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let targetObject = "/tmp/sv-reopen-target-\(UUID().uuidString)"
+        let otherObject = "/tmp/sv-reopen-other-\(UUID().uuidString)"
+        let counter = Counter()
+
+        let observer = ReopenNotificationObserver(
+            name: AppRuntime.reopenWindowNotificationName,
+            object: targetObject
+        ) {
+            counter.increment()
+        }
+        defer { observer.stop() }
+
+        DistributedNotificationCenter.default().postNotificationName(
+            AppRuntime.reopenWindowNotificationName,
+            object: otherObject,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(counter.count, 0)
+
+        DistributedNotificationCenter.default().postNotificationName(
+            AppRuntime.reopenWindowNotificationName,
+            object: targetObject,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+
+        let deadline = ContinuousClock().now + .seconds(2)
+        while ContinuousClock().now < deadline && counter.count == 0 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(counter.count, 1)
+
+        observer.stop()
+        DistributedNotificationCenter.default().postNotificationName(
+            AppRuntime.reopenWindowNotificationName,
+            object: targetObject,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(counter.count, 1)
+    }
+
+#if DEBUG
     func testTestDriverRejectsUnknownAuditActionFilterAndEnforcesSocketMode() async throws {
         let (vault, cleanup) = try await makeIsolatedVault()
         defer { cleanup() }
@@ -978,4 +1194,5 @@ final class VaultAppModelTests: XCTestCase {
         }
         return object
     }
+#endif
 }

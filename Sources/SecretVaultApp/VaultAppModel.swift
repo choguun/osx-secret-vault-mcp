@@ -119,6 +119,7 @@ public final class VaultAppModel {
     public private(set) var revealedSecret: RevealedSecretState?
     public private(set) var displayNow: Date
     public private(set) var isCooldownTickerRunning = false
+    public private(set) var loginItemStatus: LoginItemStatus
 
     public var isBusy: Bool {
         busyCount > 0
@@ -137,6 +138,7 @@ public final class VaultAppModel {
 
     private let vault: Vault
     private let mcpHost: MCPServerHost?
+    private let loginItemManager: any LoginItemManaging
     private let cooldownTickInterval: Duration
     private let notificationCenter: NotificationCenter
     private let observerBag: ObserverBag
@@ -163,6 +165,7 @@ public final class VaultAppModel {
         bridgePath: AbsoluteFilePath,
         clipboardGuard: ClipboardGuard = ClipboardGuard(),
         approvalCoordinator: ApprovalCoordinator = ApprovalCoordinator(),
+        loginItemManager: any LoginItemManaging = SMAppServiceLoginItemManager(),
         revealTTLSeconds: TimeInterval = VaultAppModel.defaultRevealTTLSeconds,
         cooldownTickInterval: Duration = .seconds(1),
         notificationCenter: NotificationCenter = .default,
@@ -174,6 +177,8 @@ public final class VaultAppModel {
         self.bridgePath = bridgePath
         self.clipboardGuard = clipboardGuard
         self.approvalCoordinator = approvalCoordinator
+        self.loginItemManager = loginItemManager
+        self.loginItemStatus = loginItemManager.currentStatus()
         self.revealTTLSeconds = max(0.05, revealTTLSeconds)
         self.cooldownTickInterval = cooldownTickInterval
         self.notificationCenter = notificationCenter
@@ -192,6 +197,7 @@ public final class VaultAppModel {
 
     public func startObserving() {
         registerNotificationObserversIfNeeded()
+        refreshLoginItemStatus()
         guard vaultUpdatesTask == nil else { return }
 
         let vault = self.vault
@@ -256,6 +262,7 @@ public final class VaultAppModel {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.isAppActiveForReveal = true
+                self?.refreshLoginItemStatus()
             }
         }
         observerBag.add(becomeActiveToken)
@@ -537,6 +544,35 @@ public final class VaultAppModel {
 
     public func clearBannerError() {
         bannerError = nil
+    }
+
+    public func refreshLoginItemStatus() {
+        loginItemStatus = loginItemManager.currentStatus()
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        bannerError = nil
+        do {
+            try loginItemManager.setEnabled(enabled)
+            refreshLoginItemStatus()
+            switch loginItemStatus {
+            case .enabled:
+                showStatusMessage("Launch at Login enabled.")
+            case .requiresApproval:
+                showStatusMessage("Approve Secret Vault in System Settings > Login Items to finish enabling Launch at Login.")
+            case .notRegistered:
+                showStatusMessage("Launch at Login disabled.")
+            case .notFound, .unavailable:
+                break
+            }
+        } catch {
+            refreshLoginItemStatus()
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func openLoginItemsSettings() {
+        loginItemManager.openSystemSettings()
     }
 
     public func clearStatusMessage() {
