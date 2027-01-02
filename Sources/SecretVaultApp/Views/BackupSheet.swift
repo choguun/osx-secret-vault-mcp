@@ -191,7 +191,7 @@ public struct BackupSheet: View {
         do {
             passphraseMaterial = try SecretMaterial(passphraseText)
         } catch {
-            localError = "Passphrase cannot be empty."
+            localError = VaultAppModel.formatValidationError(error)
             return
         }
 

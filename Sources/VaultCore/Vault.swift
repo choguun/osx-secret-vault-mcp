@@ -2214,7 +2214,7 @@ public actor Vault {
 
     private static func readBackupFileSafely(at path: AbsoluteFilePath) throws(VaultError) -> Data {
         let rawPath = path.rawValue
-        let fd = open(rawPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(rawPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             let err = errno
             if err == ELOOP {

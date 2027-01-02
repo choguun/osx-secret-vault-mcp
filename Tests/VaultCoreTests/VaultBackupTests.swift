@@ -783,6 +783,24 @@ final class VaultBackupTests: XCTestCase {
             }
         }
 
+        let fifoURL = tempDir.appendingPathComponent("named-pipe.svbackup")
+        XCTAssertEqual(mkfifo(fifoURL.path, 0o600), 0)
+        let fifoPath = try AbsoluteFilePath(fifoURL.path)
+        do {
+            _ = try await target.vault.importEncryptedBackupFromFile(
+                at: fifoPath,
+                passphrase: passphrase,
+                mode: .merge
+            )
+            XCTFail("Expected FIFO import refusal without blocking")
+        } catch {
+            if case .storageError(let msg) = error {
+                XCTAssertTrue(msg.lowercased().contains("regular file"), "Unexpected error: \(msg)")
+            } else {
+                XCTFail("Expected storageError for FIFO import, got \(error)")
+            }
+        }
+
         let report = try await target.vault.importEncryptedBackupFromFile(
             at: backupPath,
             passphrase: passphrase,
