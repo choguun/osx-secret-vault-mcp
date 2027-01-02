@@ -472,6 +472,12 @@ public struct PoolDetailView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(model.isBusy)
+                .accessibilityLabel(revealed == nil ? "Reveal \(slot.label) secret" : "Hide \(slot.label) secret")
+                .help(
+                    revealed == nil
+                        ? "Authenticate with Touch ID or macOS password to reveal this secret"
+                        : "Hide revealed secret"
+                )
 
                 Button {
                     Task {
@@ -484,6 +490,7 @@ public struct PoolDetailView: View {
                 .controlSize(.small)
                 .disabled(model.isBusy)
                 .accessibilityLabel("Copy \(slot.label) secret")
+                .help("Authenticate with Touch ID or macOS password to copy this secret")
 
                 if canResetCooldown {
                     Button {

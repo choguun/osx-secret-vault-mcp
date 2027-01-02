@@ -136,6 +136,7 @@ private final class SendableLAContextBox: @unchecked Sendable {
 internal struct SystemBiometricAuthenticator: BiometricAuthenticator {
     func evaluate(reason: String) async -> BiometricAuthResult {
         let box = SendableLAContextBox()
+        box.context.touchIDAuthenticationAllowableReuseDuration = 0
         var authError: NSError?
         guard box.context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
             let message = authError?.localizedDescription ?? "macOS authentication is unavailable"
@@ -192,6 +193,8 @@ internal enum ApprovalDecision: Equatable, Sendable {
 }
 
 internal protocol ApprovalGate: Sendable {
+    var requiresHumanAuthentication: Bool { get }
+    func authenticateHuman(reason: String) async -> BiometricAuthResult
     func authorize(_ request: AccessApprovalRequest) async -> ApprovalDecision
     func activeSessions() async -> [ActiveApprovalSession]
     func revokeSessions(for poolID: PoolID?) async
@@ -541,6 +544,17 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         for entry in activePrompts.values {
             entry.controller.cancelSuperseded()
         }
+    }
+
+    nonisolated var requiresHumanAuthentication: Bool {
+        biometricEnabled
+    }
+
+    nonisolated func authenticateHuman(reason: String) async -> BiometricAuthResult {
+        guard biometricEnabled else {
+            return .authenticated
+        }
+        return await authenticator.evaluate(reason: reason)
     }
 
     func authorize(_ request: AccessApprovalRequest) async -> ApprovalDecision {

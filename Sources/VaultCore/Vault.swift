@@ -19,11 +19,20 @@ internal struct VaultDependencies: Sendable {
     let clock: any VaultClock
 }
 
+public enum SecretRevealPurpose: String, Equatable, Hashable, Sendable {
+    case reveal
+    case copy
+}
+
 public actor Vault {
     public static let defaultKeychainServiceName = "com.choguun.osx-secret-vault-mcp.key.v1"
 
     public static func describeKeychainStatus(_ status: Int32) -> String {
         LoginKeychainStore.describeStatus(status)
+    }
+
+    public nonisolated var requiresHumanAuthenticationForReveal: Bool {
+        dependencies.approvalGate.requiresHumanAuthentication
     }
 
     private struct EnvTargetSignature: Equatable, Hashable, Sendable {
@@ -761,7 +770,53 @@ public actor Vault {
         return latestPool
     }
 
-    public func revealSecret(poolID: PoolID, keyID: KeyID) async throws(VaultError) -> SecretMaterial {
+    public func revealSecret(
+        poolID: PoolID,
+        keyID: KeyID,
+        purpose: SecretRevealPurpose = .reveal
+    ) async throws(VaultError) -> SecretMaterial {
+        guard let initialPoolIndex = pools.firstIndex(where: { $0.id == poolID }) else {
+            throw .poolIDNotFound(poolID)
+        }
+        let initialPool = pools[initialPoolIndex]
+        guard let initialSlot = initialPool.slots.first(where: { $0.id == keyID }) else {
+            throw .keyNotFound(keyID)
+        }
+
+        let sanitizedLabel = Self.sanitizeAuthenticationDisplayText(initialSlot.label)
+        let sanitizedPoolName = Self.sanitizeAuthenticationDisplayText(initialPool.displayName)
+        let verb = purpose == .copy ? "copy" : "reveal"
+        let reason = "\(verb) the secret for '\(sanitizedLabel)' in '\(sanitizedPoolName)'"
+
+        let authResult = await dependencies.approvalGate.authenticateHuman(reason: reason)
+        if case .denied(let denial) = authResult {
+            let denialDetail: String
+            switch denial {
+            case .userRejected:
+                denialDetail = "\(purpose.rawValue)_auth_rejected"
+            case .timedOut:
+                denialDetail = "\(purpose.rawValue)_auth_timed_out"
+            case .authenticationUnavailable:
+                denialDetail = "\(purpose.rawValue)_auth_unavailable"
+            }
+            await dependencies.auditLog.append(
+                AuditEvent(
+                    timestamp: dependencies.clock.now(),
+                    caller: .humanApp,
+                    poolID: poolID,
+                    poolSlug: initialPool.slug,
+                    keyID: keyID,
+                    keyFingerprint: initialSlot.fingerprint,
+                    epoch: initialPool.epoch,
+                    action: .secretRevealedInApp,
+                    outcome: .denied,
+                    detail: denialDetail
+                )
+            )
+            throw .approvalDenied(denial)
+        }
+
+        // Re-locate pool and slot after authentication suspension in case state changed concurrently.
         guard let poolIndex = pools.firstIndex(where: { $0.id == poolID }) else {
             throw .poolIDNotFound(poolID)
         }
@@ -816,10 +871,18 @@ public actor Vault {
                 keyFingerprint: slot.fingerprint,
                 epoch: pools[poolIndex].epoch,
                 action: .secretRevealedInApp,
-                outcome: .succeeded
+                outcome: .succeeded,
+                detail: purpose.rawValue
             )
         )
         return secret
+    }
+
+    private static func sanitizeAuthenticationDisplayText(_ raw: String) -> String {
+        let cleaned = raw
+            .unicodeScalars
+            .filter { $0.value >= 0x20 && $0.value != 0x7F }
+        return String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespaces)
     }
 
     public func retryEnvSync(poolID: PoolID) async throws(VaultError) -> [EnvSyncStatus] {

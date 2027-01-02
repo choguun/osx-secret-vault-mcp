@@ -1722,4 +1722,223 @@ final class VaultAppModelTests: XCTestCase {
         return object
     }
 #endif
+
+    private actor ControllableBiometricAuth: BiometricAuthenticator {
+        var nextResult: BiometricAuthResult = .authenticated
+        var suspendNext = false
+        private(set) var reasons: [String] = []
+        private var pendingContinuation: CheckedContinuation<BiometricAuthResult, Never>?
+        private var enterContinuation: CheckedContinuation<Void, Never>?
+
+        func setNextResult(_ result: BiometricAuthResult) {
+            nextResult = result
+        }
+
+        func enableSuspendNext() {
+            suspendNext = true
+        }
+
+        func waitUntilSuspended() async {
+            if pendingContinuation != nil { return }
+            await withCheckedContinuation { continuation in
+                enterContinuation = continuation
+            }
+        }
+
+        func resume(with result: BiometricAuthResult) {
+            let continuation = pendingContinuation
+            pendingContinuation = nil
+            continuation?.resume(returning: result)
+        }
+
+        func evaluate(reason: String) async -> BiometricAuthResult {
+            reasons.append(reason)
+            if suspendNext {
+                suspendNext = false
+                return await withCheckedContinuation { continuation in
+                    pendingContinuation = continuation
+                    enterContinuation?.resume()
+                    enterContinuation = nil
+                }
+            }
+            return nextResult
+        }
+    }
+
+    private func makeBiometricIsolatedVault(
+        authenticator: any BiometricAuthenticator
+    ) async throws -> (vault: Vault, cleanup: () -> Void) {
+        let runID = UUID().uuidString.lowercased()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secret-vault-app-bio-tests-\(runID)", isDirectory: true)
+        let serviceName = "com.choguun.osx-secret-vault-mcp.appbiotest.\(runID)"
+        let paths = try VaultPaths.resolve(appSupportDirectory: tempDir, prepareDirectories: true)
+        let clock = SystemClock()
+        let dependencies = VaultDependencies(
+            keychain: LoginKeychainStore(serviceName: serviceName),
+            stateStore: AtomicJSONStateStore(filePath: paths.metadataFile),
+            envSyncer: AtomicEnvFileSyncer(),
+            auditLog: NDJSONAuditLog(filePath: paths.auditLogFile),
+            approvalGate: LocalAuthApprovalGate(
+                clock: clock,
+                promptTimeout: .seconds(60),
+                biometricEnabled: true,
+                authenticator: authenticator
+            ),
+            clock: clock
+        )
+        let vault = try await Vault.boot(dependencies: dependencies)
+        let cleanup: () -> Void = {
+            try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        return (vault, cleanup)
+    }
+
+    func testAuthenticatedRevealHandlesMacOSAuthSheetFocusHandoffAndDenial() async throws {
+        let auth = ControllableBiometricAuth()
+        let (vault, cleanup) = try await makeBiometricIsolatedVault(authenticator: auth)
+        defer { cleanup() }
+
+        let center = NotificationCenter()
+        let pasteboard = InMemoryPasteboardDriver()
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: pasteboard),
+            revealTTLSeconds: 5,
+            postAuthActivationTimeout: .milliseconds(150),
+            notificationCenter: center
+        )
+        defer { model.stopObserving() }
+
+        var poolID: PoolID?
+        var keyID: KeyID?
+        let setupOK = await model.run { vault in
+            let pool = try await vault.createPool(
+                CreatePoolInput(
+                    slug: try PoolSlug("bio-reveal-pool"),
+                    displayName: "OpenCode Keys",
+                    accessPolicy: .autoApprove
+                )
+            )
+            poolID = pool.id
+            let slot = try await vault.addKey(
+                poolID: pool.id,
+                label: "visaruth.s",
+                secret: try SecretMaterial("oc_secret_touchid_111122223333")
+            )
+            keyID = slot.id
+        }
+        XCTAssertTrue(setupOK)
+        let targetPoolID = try XCTUnwrap(poolID)
+        let targetKeyID = try XCTUnwrap(keyID)
+
+        // 1. Real macOS Touch ID flow: system auth sheet posts didResignActive, auth returns,
+        // and didBecomeActive arrives shortly after evaluatePolicy finishes.
+        await auth.enableSuspendNext()
+        let revealTask = Task {
+            await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        }
+        await auth.waitUntilSuspended()
+        XCTAssertTrue(model.isModalOrApprovalActive)
+
+        center.post(name: NSApplication.didResignActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(15))
+        await auth.resume(with: .authenticated)
+        try await Task.sleep(for: .milliseconds(25))
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        await revealTask.value
+
+        XCTAssertFalse(model.isModalOrApprovalActive)
+        XCTAssertEqual(model.revealedSecret?.exposedValue, "oc_secret_touchid_111122223333")
+        XCTAssertNil(model.bannerError)
+
+        // 2. Once revealed, resigning active hides the secret immediately as before.
+        center.post(name: NSApplication.didResignActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(model.revealedSecret)
+
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(20))
+
+        // 3. Cancelled Touch ID on reveal keeps secret hidden and surfaces clear error.
+        await auth.setNextResult(.denied(.userRejected))
+        await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertNil(model.revealedSecret)
+        XCTAssertEqual(model.bannerError, "Authentication was cancelled or denied.")
+
+        // 4. Cancelled Touch ID on copy leaves clipboard untouched; authenticated copy writes concealed value.
+        await model.copySecret(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertNil(pasteboard.readString())
+        XCTAssertEqual(model.bannerError, "Authentication was cancelled or denied.")
+
+        await auth.setNextResult(.authenticated)
+        await model.copySecret(poolID: targetPoolID, keyID: targetKeyID)
+        XCTAssertEqual(pasteboard.readString(), "oc_secret_touchid_111122223333")
+        XCTAssertNil(model.bannerError)
+    }
+
+    func testAuthenticatedRevealAbortsOnScreenLockOrTrueBackgroundSwitch() async throws {
+        let auth = ControllableBiometricAuth()
+        let (vault, cleanup) = try await makeBiometricIsolatedVault(authenticator: auth)
+        defer { cleanup() }
+
+        let center = NotificationCenter()
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver()),
+            revealTTLSeconds: 5,
+            postAuthActivationTimeout: .milliseconds(80),
+            notificationCenter: center
+        )
+        defer { model.stopObserving() }
+
+        var poolID: PoolID?
+        var keyID: KeyID?
+        let setupOK = await model.run { vault in
+            let pool = try await vault.createPool(
+                CreatePoolInput(slug: try PoolSlug("bio-abort-pool"), displayName: "Abort Pool", accessPolicy: .autoApprove)
+            )
+            poolID = pool.id
+            let slot = try await vault.addKey(
+                poolID: pool.id,
+                label: "Key A",
+                secret: try SecretMaterial("sk-abort-auth-111122223333")
+            )
+            keyID = slot.id
+        }
+        XCTAssertTrue(setupOK)
+        let targetPoolID = try XCTUnwrap(poolID)
+        let targetKeyID = try XCTUnwrap(keyID)
+
+        // 1. User switches to another app and never returns -> must NOT reveal after timeout.
+        await auth.enableSuspendNext()
+        let bgTask = Task {
+            await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        }
+        await auth.waitUntilSuspended()
+        center.post(name: NSApplication.didResignActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(15))
+        await auth.resume(with: .authenticated)
+        await bgTask.value
+        XCTAssertNil(model.revealedSecret)
+
+        // Bring app back active for next case.
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(15))
+
+        // 2. Explicit hideRevealedSecret() (screen lock / window close) during auth aborts reveal
+        // even if Touch ID succeeds and app remains active.
+        await auth.enableSuspendNext()
+        let lockTask = Task {
+            await model.revealSecretTemporarily(poolID: targetPoolID, keyID: targetKeyID)
+        }
+        await auth.waitUntilSuspended()
+        model.hideRevealedSecret()
+        await auth.resume(with: .authenticated)
+        await lockTask.value
+        XCTAssertNil(model.revealedSecret)
+    }
 }

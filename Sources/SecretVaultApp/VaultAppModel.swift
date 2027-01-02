@@ -188,6 +188,7 @@ public final class VaultAppModel {
     private let mcpHost: MCPServerHost?
     private let loginItemManager: any LoginItemManaging
     private let cooldownTickInterval: Duration
+    private let postAuthActivationTimeout: Duration
     private let notificationCenter: NotificationCenter
     private let observerBag: ObserverBag
     private let clock: @Sendable () -> Date
@@ -198,6 +199,9 @@ public final class VaultAppModel {
     private var cooldownTickerGeneration: UInt64 = 0
     private var sessionExpiryGeneration: UInt64 = 0
     private var isAppActiveForReveal = true
+    private var isAwaitingHumanAuthentication = false
+    private var isAwaitingRevealAuthentication = false
+    private var appActivationWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private weak var observedMainWindow: NSWindow?
 
     private var vaultUpdatesTask: Task<Void, Never>?
@@ -217,6 +221,7 @@ public final class VaultAppModel {
         loginItemManager: any LoginItemManaging = SMAppServiceLoginItemManager(),
         revealTTLSeconds: TimeInterval = VaultAppModel.defaultRevealTTLSeconds,
         cooldownTickInterval: Duration = .seconds(1),
+        postAuthActivationTimeout: Duration = .seconds(2),
         notificationCenter: NotificationCenter = .default,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -230,6 +235,7 @@ public final class VaultAppModel {
         self.loginItemStatus = loginItemManager.currentStatus()
         self.revealTTLSeconds = max(0.05, revealTTLSeconds)
         self.cooldownTickInterval = cooldownTickInterval
+        self.postAuthActivationTimeout = postAuthActivationTimeout
         self.notificationCenter = notificationCenter
         self.observerBag = ObserverBag(center: notificationCenter)
         self.clock = clock
@@ -298,8 +304,18 @@ public final class VaultAppModel {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.isAppActiveForReveal = false
-                self?.hideRevealedSecret()
+                guard let self else { return }
+                self.isAppActiveForReveal = false
+                if self.isAwaitingRevealAuthentication {
+                    // System Touch ID / password sheet briefly takes focus out-of-process.
+                    // Clear any visible secret without invalidating the in-flight auth reveal;
+                    // focus return is verified before displaying the authenticated secret.
+                    self.revealExpiryTask?.cancel()
+                    self.revealExpiryTask = nil
+                    self.revealedSecret = nil
+                } else {
+                    self.hideRevealedSecret()
+                }
             }
         }
         observerBag.add(resignToken)
@@ -310,8 +326,10 @@ public final class VaultAppModel {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.isAppActiveForReveal = true
-                self?.refreshLoginItemStatus()
+                guard let self else { return }
+                self.isAppActiveForReveal = true
+                self.resumeAppActivationWaiters(activated: true)
+                self.refreshLoginItemStatus()
             }
         }
         observerBag.add(becomeActiveToken)
@@ -420,18 +438,47 @@ public final class VaultAppModel {
     }
 
     public func revealSecretTemporarily(poolID: PoolID, keyID: KeyID) async {
+        guard !isAwaitingHumanAuthentication else { return }
         hideRevealedSecret()
         guard isAppActiveForReveal else { return }
         let generation = revealGeneration
         let priorPoolUpdatedAt = snapshot.pool(id: poolID)?.updatedAt
+        let requiresAuth = vault.requiresHumanAuthenticationForReveal
+
+        if requiresAuth {
+            isAwaitingHumanAuthentication = true
+            isAwaitingRevealAuthentication = true
+            setChildModalActive("reveal-auth", isActive: true)
+        }
+        defer {
+            if requiresAuth {
+                isAwaitingHumanAuthentication = false
+                isAwaitingRevealAuthentication = false
+                setChildModalActive("reveal-auth", isActive: false)
+            }
+        }
 
         var revealed: SecretMaterial?
         let ok = await run { vault in
-            revealed = try await vault.revealSecret(poolID: poolID, keyID: keyID)
+            revealed = try await vault.revealSecret(poolID: poolID, keyID: keyID, purpose: .reveal)
         }
         guard ok,
               let secret = revealed,
               revealGeneration == generation,
+              !Task.isCancelled
+        else {
+            return
+        }
+
+        if !isAppActiveForReveal {
+            guard requiresAuth,
+                  await waitForAppActivation(generation: generation)
+            else {
+                return
+            }
+        }
+
+        guard revealGeneration == generation,
               !Task.isCancelled,
               isAppActiveForReveal
         else {
@@ -466,18 +513,83 @@ public final class VaultAppModel {
         revealExpiryTask?.cancel()
         revealExpiryTask = nil
         revealedSecret = nil
+        resumeAppActivationWaiters(activated: false)
     }
 
     public func copySecret(poolID: PoolID, keyID: KeyID) async {
+        guard !isAwaitingHumanAuthentication else { return }
+        let requiresAuth = vault.requiresHumanAuthenticationForReveal
+        if requiresAuth {
+            isAwaitingHumanAuthentication = true
+            setChildModalActive("reveal-auth", isActive: true)
+        }
+        defer {
+            if requiresAuth {
+                isAwaitingHumanAuthentication = false
+                setChildModalActive("reveal-auth", isActive: false)
+            }
+        }
+
         var fetched: SecretMaterial?
         let ok = await run { vault in
-            fetched = try await vault.revealSecret(poolID: poolID, keyID: keyID)
+            fetched = try await vault.revealSecret(poolID: poolID, keyID: keyID, purpose: .copy)
         }
         guard ok, let secret = fetched else { return }
 
         clipboardGuard.copySecret(secret)
         let seconds = max(1, Int(clipboardGuard.clearAfterSeconds.rounded()))
         showStatusMessage("Secret copied (clears clipboard in \(seconds)s)")
+    }
+
+    private func resumeAppActivationWaiters(activated: Bool) {
+        let waiters = appActivationWaiters
+        appActivationWaiters.removeAll()
+        for continuation in waiters.values {
+            continuation.resume(returning: activated)
+        }
+    }
+
+    private func resumeAppActivationWaiter(id: UUID, activated: Bool) {
+        if let continuation = appActivationWaiters.removeValue(forKey: id) {
+            continuation.resume(returning: activated)
+        }
+    }
+
+    private func waitForAppActivation(generation: UInt64) async -> Bool {
+        if isAppActiveForReveal {
+            return true
+        }
+        guard revealGeneration == generation, !Task.isCancelled else {
+            return false
+        }
+
+        let waiterID = UUID()
+        let timeout = postAuthActivationTimeout
+        let timeoutTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            self?.resumeAppActivationWaiter(id: waiterID, activated: false)
+        }
+        defer { timeoutTask.cancel() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if self.isAppActiveForReveal {
+                    continuation.resume(returning: true)
+                } else if self.revealGeneration != generation || Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else {
+                    self.appActivationWaiters[waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeAppActivationWaiter(id: waiterID, activated: false)
+            }
+        }
     }
 
     public func copyConfigSnippet(for client: MCPClientKind) {
@@ -1024,7 +1136,7 @@ public final class VaultAppModel {
         case .approvalDenied(let reason):
             switch reason {
             case .userRejected:
-                return "Approval was denied."
+                return "Authentication was cancelled or denied."
             case .timedOut:
                 return "Approval timed out."
             case .authenticationUnavailable(let detail):
