@@ -5,6 +5,7 @@ import VaultMCP
 
 public struct MCPSetupView: View {
     @Bindable public var model: VaultAppModel
+    @State private var activeBackupSheet: BackupSheetMode?
 
     public init(model: VaultAppModel) {
         self.model = model
@@ -20,9 +21,13 @@ public struct MCPSetupView: View {
                 serverStatusCard
                 connectedPeersCard
                 ActiveSessionsSectionView(model: model)
+                backupCard
                 clientSnippetCard
             }
             .padding(18)
+        }
+        .sheet(item: $activeBackupSheet) { mode in
+            BackupSheet(model: model, mode: mode)
         }
     }
 
@@ -181,6 +186,42 @@ public struct MCPSetupView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
         )
+    }
+
+    private var backupCard: some View {
+        SurfaceCard {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Encrypted Backup")
+                        .font(.headline)
+                    Text("Export or restore your pools and macOS Login Keychain secrets using AES-256-GCM encrypted .svbackup archives.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    Button {
+                        activeBackupSheet = .export
+                    } label: {
+                        Label("Export Backup...", systemImage: "lock.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isBusy)
+
+                    Button {
+                        activeBackupSheet = .restore
+                    } label: {
+                        Label("Import Backup...", systemImage: "arrow.down.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isBusy)
+                }
+            }
+        }
     }
 
     private var clientSnippetCard: some View {

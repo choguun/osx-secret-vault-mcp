@@ -314,6 +314,12 @@ internal final class TestDriverServer: @unchecked Sendable {
         case "cleanup_orphans":
             return await handleCleanupOrphans(payload)
 
+        case "export_backup":
+            return await handleExportBackup(payload)
+
+        case "import_backup":
+            return await handleImportBackup(payload)
+
         default:
             return ["ok": false, "error": "Unknown command '\(command)'"]
         }
@@ -1063,6 +1069,81 @@ internal final class TestDriverServer: @unchecked Sendable {
             "ok": true,
             "deleted_count": idsToDelete.count,
             "remaining_orphan_count": appModel.reconciliationReport.orphanedKeyIDs.count,
+        ]
+    }
+
+    @MainActor
+    private func handleExportBackup(_ payload: [String: Any]) async -> [String: Any] {
+        guard let pathRaw = payload["path"] as? String, !pathRaw.isEmpty else {
+            return ["ok": false, "error": "Missing 'path' for export_backup"]
+        }
+        guard let passphraseRaw = payload["passphrase"] as? String else {
+            return ["ok": false, "error": "Missing 'passphrase' for export_backup"]
+        }
+
+        let filePath: AbsoluteFilePath
+        let passphrase: SecretMaterial
+        do {
+            filePath = try AbsoluteFilePath(pathRaw)
+            passphrase = try SecretMaterial(passphraseRaw)
+        } catch {
+            return ["ok": false, "error": VaultAppModel.formatValidationError(error)]
+        }
+
+        if let error = await appModel.runReturningError({ vault in
+            try await vault.exportEncryptedBackupToFile(at: filePath, passphrase: passphrase)
+        }) {
+            return ["ok": false, "error": error]
+        }
+
+        return [
+            "ok": true,
+            "path": filePath.rawValue,
+        ]
+    }
+
+    @MainActor
+    private func handleImportBackup(_ payload: [String: Any]) async -> [String: Any] {
+        guard let pathRaw = payload["path"] as? String, !pathRaw.isEmpty else {
+            return ["ok": false, "error": "Missing 'path' for import_backup"]
+        }
+        guard let passphraseRaw = payload["passphrase"] as? String else {
+            return ["ok": false, "error": "Missing 'passphrase' for import_backup"]
+        }
+        let modeRaw = (payload["mode"] as? String) ?? BackupRestoreMode.merge.rawValue
+        guard let mode = BackupRestoreMode(rawValue: modeRaw) else {
+            return ["ok": false, "error": "Invalid backup restore mode '\(modeRaw)'"]
+        }
+
+        let filePath: AbsoluteFilePath
+        let passphrase: SecretMaterial
+        do {
+            filePath = try AbsoluteFilePath(pathRaw)
+            passphrase = try SecretMaterial(passphraseRaw)
+        } catch {
+            return ["ok": false, "error": VaultAppModel.formatValidationError(error)]
+        }
+
+        var report: BackupImportReport?
+        if let error = await appModel.runReturningError({ vault in
+            report = try await vault.importEncryptedBackupFromFile(
+                at: filePath,
+                passphrase: passphrase,
+                mode: mode
+            )
+        }) {
+            return ["ok": false, "error": error]
+        }
+
+        guard let report else {
+            return ["ok": false, "error": "Backup import did not return a report"]
+        }
+        return [
+            "ok": true,
+            "imported_pool_count": report.importedPoolCount,
+            "imported_key_count": report.importedKeyCount,
+            "skipped_pool_slugs": report.skippedPoolSlugs.map(\.rawValue),
+            "skipped_missing_secrets_count": report.skippedMissingSecretsCount,
         ]
     }
 

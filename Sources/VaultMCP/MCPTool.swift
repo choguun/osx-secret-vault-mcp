@@ -649,7 +649,8 @@ internal enum MCPTool: String, CaseIterable, Sendable {
 
         case .envPatch, .duplicatePoolID, .duplicatePoolSlug, .duplicateEnvSyncTarget,
              .duplicateKeyID, .keyNotEligible, .invalidKeyReorder,
-             .staleSnapshotSchema, .storageError:
+             .staleSnapshotSchema, .storageError,
+             .backupPassphraseTooShort, .backupInvalidFormat, .backupDecryptionFailed:
             return MCPToolCallResult(
                 payload: .object([
                     "code": .string("internal_error"),

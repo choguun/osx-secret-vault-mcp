@@ -59,4 +59,7 @@ public enum VaultError: Error, Equatable, Sendable {
     case keychainError(status: Int32, operation: String)
     case staleSnapshotSchema(foundVersion: Int, supportedVersion: Int)
     case storageError(String)
+    case backupPassphraseTooShort(minLength: Int)
+    case backupInvalidFormat(String)
+    case backupDecryptionFailed
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VaultDomain
 
@@ -802,6 +803,165 @@ public actor Vault {
 
     public func recentAuditEvents(limit: Int = 200, poolID: PoolID? = nil) async throws(VaultError) -> [AuditEvent] {
         try await dependencies.auditLog.recent(limit: limit, poolID: poolID)
+    }
+
+    public func exportEncryptedBackup(passphrase: SecretMaterial) async throws(VaultError) -> Data {
+        let built = try buildEncryptedBackupData(passphrase: passphrase)
+        await dependencies.auditLog.append(
+            AuditEvent(
+                timestamp: dependencies.clock.now(),
+                caller: .humanApp,
+                action: .backupExported,
+                outcome: .succeeded,
+                detail: "pools=\(built.poolCount),keys=\(built.keyCount)"
+            )
+        )
+        return built.data
+    }
+
+    public func exportEncryptedBackupToFile(
+        at path: AbsoluteFilePath,
+        passphrase: SecretMaterial
+    ) async throws(VaultError) {
+        let built = try buildEncryptedBackupData(passphrase: passphrase)
+        do {
+            try AtomicFileWriter.write(built.data, to: path, mode: 0o600)
+        } catch {
+            throw error.asVaultError()
+        }
+        await dependencies.auditLog.append(
+            AuditEvent(
+                timestamp: dependencies.clock.now(),
+                caller: .humanApp,
+                action: .backupExported,
+                outcome: .succeeded,
+                detail: "pools=\(built.poolCount),keys=\(built.keyCount)"
+            )
+        )
+    }
+
+    public func importEncryptedBackup(
+        _ data: Data,
+        passphrase: SecretMaterial,
+        mode: BackupRestoreMode
+    ) async throws(VaultError) -> BackupImportReport {
+        let payload = try VaultBackupCodec.decrypt(data: data, passphrase: passphrase)
+        let now = dependencies.clock.now()
+        let prepared = try prepareBackupPools(from: payload, at: now)
+
+        switch mode {
+        case .merge:
+            let existingSlugs = Set(pools.map(\.slug))
+            let existingEnvOwners = Set(pools.flatMap { $0.envSyncTargets.map(\.ownershipKey) })
+
+            var toImport: [PreparedBackupPool] = []
+            var skippedSlugs: [PoolSlug] = []
+            for candidate in prepared {
+                let slugCollides = existingSlugs.contains(candidate.pool.slug)
+                let envCollides = candidate.pool.envSyncTargets.contains {
+                    existingEnvOwners.contains($0.ownershipKey)
+                }
+                if slugCollides || envCollides {
+                    skippedSlugs.append(candidate.pool.slug)
+                } else {
+                    toImport.append(candidate)
+                }
+            }
+
+            let importedPoolCount = toImport.count
+            let importedKeyCount = toImport.reduce(0) { $0 + $1.secrets.count }
+            let skippedMissingSecretsCount = toImport.reduce(0) { $0 + $1.skippedMissingSecretsCount }
+
+            if !toImport.isEmpty {
+                let writtenKeyIDs = try writeBackupSecretsToKeychain(toImport)
+                let nextPools = pools + toImport.map(\.pool)
+                do {
+                    try dependencies.stateStore.save(nextPools)
+                } catch {
+                    deleteKeychainItemsBestEffort(writtenKeyIDs)
+                    throw error
+                }
+                pools = nextPools
+
+                for imported in toImport where !imported.pool.envSyncTargets.isEmpty {
+                    await syncCurrentActiveKeyToEnvTargets(poolID: imported.pool.id)
+                }
+            }
+
+            await dependencies.auditLog.append(
+                AuditEvent(
+                    timestamp: dependencies.clock.now(),
+                    caller: .humanApp,
+                    action: .backupImported,
+                    outcome: .succeeded,
+                    detail: "mode=merge,pools=\(importedPoolCount),keys=\(importedKeyCount),skipped=\(skippedSlugs.count)"
+                )
+            )
+            broadcastSnapshot()
+
+            return BackupImportReport(
+                importedPoolCount: importedPoolCount,
+                importedKeyCount: importedKeyCount,
+                skippedPoolSlugs: skippedSlugs,
+                skippedMissingSecretsCount: skippedMissingSecretsCount
+            )
+
+        case .replaceAll:
+            let oldKeyIDs = pools.flatMap { $0.slots.map(\.id) }
+            let importedPoolCount = prepared.count
+            let importedKeyCount = prepared.reduce(0) { $0 + $1.secrets.count }
+            let skippedMissingSecretsCount = prepared.reduce(0) { $0 + $1.skippedMissingSecretsCount }
+
+            let writtenKeyIDs = try writeBackupSecretsToKeychain(prepared)
+            let nextPools = prepared.map(\.pool)
+            do {
+                try dependencies.stateStore.save(nextPools)
+            } catch {
+                deleteKeychainItemsBestEffort(writtenKeyIDs)
+                throw error
+            }
+
+            pools = nextPools
+            reconciliationReport = ReconciliationReport(
+                newlyMissingKeys: [],
+                restoredKeys: [],
+                orphanedKeyIDs: reconciliationReport.orphanedKeyIDs
+            )
+
+            await dependencies.approvalGate.revokeSessions(for: nil)
+            for imported in prepared where !imported.pool.envSyncTargets.isEmpty {
+                await syncCurrentActiveKeyToEnvTargets(poolID: imported.pool.id)
+            }
+
+            broadcastSnapshot()
+            await dependencies.auditLog.append(
+                AuditEvent(
+                    timestamp: dependencies.clock.now(),
+                    caller: .humanApp,
+                    action: .backupImported,
+                    outcome: .succeeded,
+                    detail: "mode=replace_all,pools=\(importedPoolCount),keys=\(importedKeyCount)"
+                )
+            )
+
+            deleteKeychainItemsBestEffort(oldKeyIDs)
+
+            return BackupImportReport(
+                importedPoolCount: importedPoolCount,
+                importedKeyCount: importedKeyCount,
+                skippedPoolSlugs: [],
+                skippedMissingSecretsCount: skippedMissingSecretsCount
+            )
+        }
+    }
+
+    public func importEncryptedBackupFromFile(
+        at path: AbsoluteFilePath,
+        passphrase: SecretMaterial,
+        mode: BackupRestoreMode
+    ) async throws(VaultError) -> BackupImportReport {
+        let data = try Self.readBackupFileSafely(at: path)
+        return try await importEncryptedBackup(data, passphrase: passphrase, mode: mode)
     }
 
     public func activeApprovalSessions() async -> [ActiveApprovalSession] {
@@ -1827,6 +1987,274 @@ public actor Vault {
             return "permission_denied"
         case .ioError:
             return "io_error"
+        }
+    }
+
+    private struct PreparedBackupPool: Sendable {
+        let pool: SecretPool
+        let secrets: [(keyID: KeyID, label: String, secret: SecretMaterial)]
+        let skippedMissingSecretsCount: Int
+    }
+
+    private func buildEncryptedBackupData(
+        passphrase: SecretMaterial
+    ) throws(VaultError) -> (data: Data, poolCount: Int, keyCount: Int) {
+        try VaultBackupCodec.validateExportPassphrase(passphrase)
+        let now = dependencies.clock.now()
+        var poolEntries: [BackupPoolEntry] = []
+        poolEntries.reserveCapacity(pools.count)
+        var exportedKeyCount = 0
+
+        for pool in pools {
+            var keyEntries: [BackupKeyEntry] = []
+            keyEntries.reserveCapacity(pool.slots.count)
+            for slot in pool.slots {
+                let rawSecret: String?
+                do {
+                    let material = try dependencies.keychain.read(for: slot.id)
+                    rawSecret = material.exposeUTF8()
+                    exportedKeyCount += 1
+                } catch .itemNotFound {
+                    rawSecret = nil
+                } catch {
+                    throw error.asVaultError(keyID: slot.id)
+                }
+
+                keyEntries.append(
+                    BackupKeyEntry(
+                        label: slot.label,
+                        secret: rawSecret,
+                        availability: slot.availability.logicalAvailability,
+                        quotaHitCount: slot.quotaHitCount,
+                        consecutiveStrikes: slot.consecutiveStrikes,
+                        readCount: slot.readCount,
+                        createdAt: slot.createdAt,
+                        lastActivatedAt: slot.lastActivatedAt,
+                        lastUsedAt: slot.lastUsedAt,
+                        lastExhaustedAt: slot.lastExhaustedAt,
+                        lastCooldownEndedAt: slot.lastCooldownEndedAt
+                    )
+                )
+            }
+
+            let activeKeyIndex = pool.activeKeyID.flatMap { activeID in
+                pool.slots.firstIndex(where: { $0.id == activeID })
+            }
+            let targetEntries = pool.envSyncTargets.map { target in
+                BackupEnvTargetEntry(
+                    filePath: target.filePath,
+                    variableName: target.variableName,
+                    format: target.format
+                )
+            }
+
+            poolEntries.append(
+                BackupPoolEntry(
+                    slug: pool.slug,
+                    displayName: pool.displayName,
+                    note: pool.note,
+                    accessPolicy: pool.accessPolicy,
+                    cooldownPolicy: pool.cooldownPolicy,
+                    circuitBreaker: pool.circuitBreaker,
+                    envSyncTargets: targetEntries,
+                    keys: keyEntries,
+                    activeKeyIndex: activeKeyIndex,
+                    createdAt: pool.createdAt,
+                    updatedAt: pool.updatedAt
+                )
+            )
+        }
+
+        let payload = BackupPayload(
+            formatVersion: VaultBackupCodec.formatVersion,
+            exportedAt: now,
+            pools: poolEntries
+        )
+        let encrypted = try VaultBackupCodec.encrypt(payload: payload, passphrase: passphrase)
+        return (encrypted, poolEntries.count, exportedKeyCount)
+    }
+
+    private func prepareBackupPools(
+        from payload: BackupPayload,
+        at now: Date
+    ) throws(VaultError) -> [PreparedBackupPool] {
+        var prepared: [PreparedBackupPool] = []
+        prepared.reserveCapacity(payload.pools.count)
+
+        for entry in payload.pools {
+            let trimmedName = entry.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else {
+                throw .backupInvalidFormat("Backup contains a pool with an empty display name")
+            }
+
+            var slots: [KeySlot] = []
+            var secrets: [(keyID: KeyID, label: String, secret: SecretMaterial)] = []
+            var originalIndexToNewKeyID: [Int: KeyID] = [:]
+            var skippedMissing = 0
+
+            for (originalIndex, keyEntry) in entry.keys.enumerated() {
+                let trimmedLabel = keyEntry.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedLabel.isEmpty else {
+                    throw .backupInvalidFormat("Backup contains a key with an empty label")
+                }
+                guard let rawSecret = keyEntry.secret else {
+                    skippedMissing += 1
+                    continue
+                }
+
+                let material: SecretMaterial
+                do {
+                    material = try SecretMaterial(rawSecret)
+                } catch {
+                    throw .backupInvalidFormat("Backup contains invalid secret material")
+                }
+
+                let newKeyID = KeyID()
+                let fingerprint = KeyFingerprint.derive(from: material)
+                let slot = KeySlot(
+                    id: newKeyID,
+                    label: trimmedLabel,
+                    fingerprint: fingerprint,
+                    availability: keyEntry.availability.keyAvailability,
+                    quotaHitCount: max(0, keyEntry.quotaHitCount),
+                    consecutiveStrikes: max(0, keyEntry.consecutiveStrikes),
+                    readCount: max(0, keyEntry.readCount),
+                    createdAt: keyEntry.createdAt,
+                    lastActivatedAt: keyEntry.lastActivatedAt,
+                    lastUsedAt: keyEntry.lastUsedAt,
+                    lastExhaustedAt: keyEntry.lastExhaustedAt,
+                    lastCooldownEndedAt: keyEntry.lastCooldownEndedAt
+                )
+                slots.append(slot)
+                secrets.append((newKeyID, trimmedLabel, material))
+                originalIndexToNewKeyID[originalIndex] = newKeyID
+            }
+
+            let preferredActiveID = entry.activeKeyIndex.flatMap { originalIndexToNewKeyID[$0] }
+            let resolvedActiveID: KeyID?
+            if let preferredActiveID,
+               let preferredSlot = slots.first(where: { $0.id == preferredActiveID }),
+               PoolStateMachine.isEligible(preferredSlot, at: now) {
+                resolvedActiveID = preferredActiveID
+            } else {
+                resolvedActiveID = slots.first(where: { PoolStateMachine.isEligible($0, at: now) })?.id
+            }
+
+            let envTargets = entry.envSyncTargets.map { target in
+                EnvSyncTarget(
+                    filePath: target.filePath,
+                    variableName: target.variableName,
+                    format: target.format,
+                    lastSyncStatus: .pending
+                )
+            }
+
+            let pool = SecretPool(
+                id: PoolID(),
+                slug: entry.slug,
+                displayName: trimmedName,
+                note: entry.note,
+                accessPolicy: entry.accessPolicy,
+                cooldownPolicy: entry.cooldownPolicy,
+                circuitBreaker: entry.circuitBreaker,
+                recentRotationTimestamps: [],
+                envSyncTargets: envTargets,
+                slots: slots,
+                activeKeyID: resolvedActiveID,
+                epoch: slots.isEmpty ? .initial : RotationEpoch(1),
+                createdAt: entry.createdAt,
+                updatedAt: now
+            )
+
+            prepared.append(
+                PreparedBackupPool(
+                    pool: pool,
+                    secrets: secrets,
+                    skippedMissingSecretsCount: skippedMissing
+                )
+            )
+        }
+
+        do {
+            try PoolStateMachine.validateAllPoolInvariants(prepared.map(\.pool))
+        } catch {
+            throw .backupInvalidFormat("Backup contains conflicting pools or .env targets")
+        }
+
+        return prepared
+    }
+
+    private func writeBackupSecretsToKeychain(
+        _ prepared: [PreparedBackupPool]
+    ) throws(VaultError) -> [KeyID] {
+        var written: [KeyID] = []
+        for candidate in prepared {
+            for item in candidate.secrets {
+                do {
+                    try dependencies.keychain.save(
+                        secret: item.secret,
+                        for: item.keyID,
+                        label: item.label
+                    )
+                    written.append(item.keyID)
+                } catch {
+                    deleteKeychainItemsBestEffort(written)
+                    throw error.asVaultError(keyID: item.keyID)
+                }
+            }
+        }
+        return written
+    }
+
+    private func deleteKeychainItemsBestEffort(_ keyIDs: [KeyID]) {
+        for keyID in keyIDs {
+            try? dependencies.keychain.delete(for: keyID)
+        }
+    }
+
+    private static func readBackupFileSafely(at path: AbsoluteFilePath) throws(VaultError) -> Data {
+        let rawPath = path.rawValue
+        let fd = open(rawPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            let err = errno
+            if err == ELOOP {
+                throw .storageError("Refusing symlink backup file at \(rawPath)")
+            }
+            throw .storageError("Failed to open backup file \(rawPath): \(String(cString: strerror(err))) (errno \(err))")
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let err = errno
+            throw .storageError("fstat failed on backup file \(rawPath): \(String(cString: strerror(err))) (errno \(err))")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw .storageError("Backup file is not a regular file: \(rawPath)")
+        }
+        guard st.st_size <= Int64(VaultBackupCodec.maxBackupFileBytes) else {
+            throw .backupInvalidFormat("Backup archive exceeds 16 MiB limit")
+        }
+
+        var output = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { rawBuffer in
+                Darwin.read(fd, rawBuffer.baseAddress, rawBuffer.count)
+            }
+            if count > 0 {
+                if output.count + count > VaultBackupCodec.maxBackupFileBytes {
+                    throw .backupInvalidFormat("Backup archive exceeds 16 MiB limit")
+                }
+                output.append(contentsOf: buffer.prefix(count))
+            } else if count == 0 {
+                return output
+            } else if errno == EINTR {
+                continue
+            } else {
+                let err = errno
+                throw .storageError("Failed reading backup file \(rawPath): \(String(cString: strerror(err))) (errno \(err))")
+            }
         }
     }
 

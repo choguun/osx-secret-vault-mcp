@@ -782,3 +782,27 @@ public enum ApprovalPromptEvent: Equatable, Sendable {
     case promptFinished(id: UUID)
     case sessionsChanged([ActiveApprovalSession])
 }
+
+public enum BackupRestoreMode: String, Equatable, Hashable, Sendable, Codable, CaseIterable {
+    case merge = "merge"
+    case replaceAll = "replace_all"
+}
+
+public struct BackupImportReport: Equatable, Hashable, Sendable, Codable {
+    public let importedPoolCount: Int
+    public let importedKeyCount: Int
+    public let skippedPoolSlugs: [PoolSlug]
+    public let skippedMissingSecretsCount: Int
+
+    public init(
+        importedPoolCount: Int,
+        importedKeyCount: Int,
+        skippedPoolSlugs: [PoolSlug] = [],
+        skippedMissingSecretsCount: Int = 0
+    ) {
+        self.importedPoolCount = importedPoolCount
+        self.importedKeyCount = importedKeyCount
+        self.skippedPoolSlugs = skippedPoolSlugs
+        self.skippedMissingSecretsCount = skippedMissingSecretsCount
+    }
+}

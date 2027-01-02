@@ -24,6 +24,8 @@ public enum AuditAction: String, Equatable, Hashable, Sendable, Codable, CaseIte
     case envSynced = "env_synced"
     case envSyncFailed = "env_sync_failed"
     case startupReconciled = "startup_reconciled"
+    case backupExported = "backup_exported"
+    case backupImported = "backup_imported"
 }
 
 public enum AuditOutcome: String, Equatable, Hashable, Sendable, Codable, CaseIterable {

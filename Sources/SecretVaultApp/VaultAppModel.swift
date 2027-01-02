@@ -770,6 +770,12 @@ public final class VaultAppModel {
             return "Vault metadata schema v\(found) is newer than supported v\(supported)."
         case .storageError(let detail):
             return "Vault storage error: \(detail)"
+        case .backupPassphraseTooShort(let minLength):
+            return "Backup passphrase must be at least \(minLength) characters."
+        case .backupInvalidFormat(let detail):
+            return "Invalid backup archive: \(detail)"
+        case .backupDecryptionFailed:
+            return "Backup decryption failed. Verify the passphrase and ensure the archive has not been modified."
         }
     }
 

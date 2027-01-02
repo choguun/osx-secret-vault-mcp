@@ -832,6 +832,92 @@ final class VaultAppModelTests: XCTestCase {
         XCTAssertNil(model.auditActionFilter)
     }
 
+    func testTestDriverBackupCircuitBreakerAndErrorFormatting() async throws {
+        let (vault, cleanup) = try await makeIsolatedVault()
+        defer { cleanup() }
+
+        let model = VaultAppModel(
+            vault: vault,
+            bridgePath: try makeBridgePath(),
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver())
+        )
+        defer { model.stopObserving() }
+
+        let runID = UUID().uuidString.lowercased()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sv-drv-pr6-\(runID.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driverSocket = try AbsoluteFilePath(tempDir.appendingPathComponent("d.sock").path)
+        let mcpSocket = try AbsoluteFilePath(tempDir.appendingPathComponent("v.sock").path)
+        let server = TestDriverServer(
+            socketPath: driverSocket,
+            mcpSocketPath: mcpSocket,
+            appModel: model,
+            hostDelegate: StubDriverHostDelegate()
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let createResp = try await Self.sendDriverRequest(
+            to: driverSocket.rawValue,
+            json: #"{"cmd":"submit_form","form":"create_pool","slug":"drv-backup","display_name":"Driver Backup","circuit_breaker_max_rotations":2,"circuit_breaker_window_seconds":60}"#
+        )
+        XCTAssertEqual(createResp["ok"] as? Bool, true)
+
+        let addKeyResp = try await Self.sendDriverRequest(
+            to: driverSocket.rawValue,
+            json: #"{"cmd":"submit_form","form":"add_key","pool_slug":"drv-backup","label":"Primary","secret":"sk-driver-backup-111122223333"}"#
+        )
+        XCTAssertEqual(addKeyResp["ok"] as? Bool, true)
+
+        let backupPath = tempDir.appendingPathComponent("driver.svbackup").path
+        let exportResp = try await Self.sendDriverRequest(
+            to: driverSocket.rawValue,
+            json: #"{"cmd":"export_backup","path":"\#(backupPath)","passphrase":"driver-backup-passphrase"}"#
+        )
+        XCTAssertEqual(exportResp["ok"] as? Bool, true)
+
+        let deleteResp = try await Self.sendDriverRequest(
+            to: driverSocket.rawValue,
+            json: #"{"cmd":"click_action","action":"delete_pool","pool_slug":"drv-backup"}"#
+        )
+        XCTAssertEqual(deleteResp["ok"] as? Bool, true)
+        XCTAssertTrue(model.snapshot.pools.isEmpty)
+
+        let importResp = try await Self.sendDriverRequest(
+            to: driverSocket.rawValue,
+            json: #"{"cmd":"import_backup","path":"\#(backupPath)","passphrase":"driver-backup-passphrase","mode":"merge"}"#
+        )
+        XCTAssertEqual(importResp["ok"] as? Bool, true)
+        XCTAssertEqual(importResp["imported_pool_count"] as? Int, 1)
+        XCTAssertEqual(importResp["imported_key_count"] as? Int, 1)
+        XCTAssertEqual(model.snapshot.pools.first?.circuitBreaker?.maxRotations, 2)
+
+        let resetBreakerResp = try await Self.sendDriverRequest(
+            to: driverSocket.rawValue,
+            json: #"{"cmd":"click_action","action":"reset_circuit_breaker","pool_slug":"drv-backup"}"#
+        )
+        XCTAssertEqual(resetBreakerResp["ok"] as? Bool, true)
+
+        XCTAssertTrue(
+            VaultAppModel.formatError(.backupPassphraseTooShort(minLength: 12)).contains("12")
+        )
+        XCTAssertTrue(
+            VaultAppModel.formatError(.backupDecryptionFailed).contains("decryption failed")
+        )
+        XCTAssertTrue(
+            VaultAppModel.formatError(
+                .rotationCircuitBreakerOpen(
+                    pool: try PoolSlug("drv-backup"),
+                    retryAfterSeconds: 30,
+                    windowLimit: 2
+                )
+            ).contains("circuit breaker")
+        )
+    }
+
     private static func sendDriverRequest(
         to socketPath: String,
         json: String
