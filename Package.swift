@@ -14,6 +14,7 @@ let package = Package(
         .executable(name: "VaultCoreProbe", targets: ["VaultCoreProbe"]),
         .executable(name: "secret-vault-mcp", targets: ["SecretVaultBridge"]),
         .executable(name: "VaultMCPHostCLI", targets: ["VaultMCPHostCLI"]),
+        .executable(name: "SecretVault", targets: ["SecretVaultApp"]),
     ],
     targets: [
         .target(
@@ -39,6 +40,10 @@ let package = Package(
             name: "VaultMCPHostCLI",
             dependencies: ["VaultDomain", "VaultCore", "VaultMCP"]
         ),
+        .executableTarget(
+            name: "SecretVaultApp",
+            dependencies: ["VaultDomain", "VaultCore", "VaultMCP"]
+        ),
         .testTarget(
             name: "VaultDomainTests",
             dependencies: ["VaultDomain"]
@@ -50,6 +55,10 @@ let package = Package(
         .testTarget(
             name: "VaultMCPTests",
             dependencies: ["VaultDomain", "VaultCore", "VaultMCP"]
+        ),
+        .testTarget(
+            name: "SecretVaultAppTests",
+            dependencies: ["VaultDomain", "VaultCore", "VaultMCP", "SecretVaultApp"]
         ),
     ]
 )
