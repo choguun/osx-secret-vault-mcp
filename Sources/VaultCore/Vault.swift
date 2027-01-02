@@ -2232,6 +2232,10 @@ public actor Vault {
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw .storageError("Backup file is not a regular file: \(rawPath)")
         }
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
         guard st.st_size <= Int64(VaultBackupCodec.maxBackupFileBytes) else {
             throw .backupInvalidFormat("Backup archive exceeds 16 MiB limit")
         }

@@ -12,16 +12,27 @@ EXPLICIT_SIGN_IDENTITY=0
 AUTO_SIGN=0
 
 detect_signing_identity() {
-    local identities match
+    local identities line hash name dev_id_hash="" apple_dev_hash=""
+    local pattern='^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"([^"]+)"[[:space:]]*$'
     identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    match="$(printf '%s\n' "$identities" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"(Developer ID Application:[^"]+)"[[:space:]]*$/\1/p' | head -n 1)"
-    if [[ -n "$match" ]]; then
-        printf '%s\n' "$match"
+    while IFS= read -r line; do
+        if [[ "$line" =~ $pattern ]]; then
+            hash="${BASH_REMATCH[1]}"
+            name="${BASH_REMATCH[2]}"
+            if [[ -z "$dev_id_hash" && "$name" == "Developer ID Application:"* ]]; then
+                dev_id_hash="$hash"
+            elif [[ -z "$apple_dev_hash" && "$name" == "Apple Development:"* ]]; then
+                apple_dev_hash="$hash"
+            fi
+        fi
+    done <<<"$identities"
+
+    if [[ -n "$dev_id_hash" ]]; then
+        printf '%s\n' "$dev_id_hash"
         return 0
     fi
-    match="$(printf '%s\n' "$identities" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"(Apple Development:[^"]+)"[[:space:]]*$/\1/p' | head -n 1)"
-    if [[ -n "$match" ]]; then
-        printf '%s\n' "$match"
+    if [[ -n "$apple_dev_hash" ]]; then
+        printf '%s\n' "$apple_dev_hash"
         return 0
     fi
     return 1
@@ -86,6 +97,10 @@ if [[ "$OUTPUT_APP" == "/" ]]; then
     exit 2
 fi
 
+if [[ "$OUTPUT_APP" != /* ]]; then
+    OUTPUT_APP="$PWD/$OUTPUT_APP"
+fi
+
 if [[ "$AUTO_SIGN" -eq 1 ]]; then
     if DETECTED_IDENTITY="$(detect_signing_identity)"; then
         SIGN_IDENTITY="$DETECTED_IDENTITY"
@@ -143,6 +158,12 @@ fi
 
 PARENT_DIR="$(dirname "$OUTPUT_APP")"
 mkdir -p "$PARENT_DIR"
+PARENT_DIR="$(cd "$PARENT_DIR" && pwd)"
+if [[ "$PARENT_DIR" == "/" ]]; then
+    OUTPUT_APP="/$(basename "$OUTPUT_APP")"
+else
+    OUTPUT_APP="$PARENT_DIR/$(basename "$OUTPUT_APP")"
+fi
 rm -rf "$OUTPUT_APP"
 
 mkdir -p "$OUTPUT_APP/Contents/MacOS" "$OUTPUT_APP/Contents/Resources"
@@ -164,7 +185,8 @@ codesign --verify --deep --strict "$OUTPUT_APP"
 
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
     for target in "$OUTPUT_APP/Contents/MacOS/secret-vault-mcp" "$OUTPUT_APP"; do
-        if ! codesign -dvv "$target" 2>&1 | grep -Eq 'flags=.*runtime'; then
+        CODESIGN_INFO="$(codesign -dvv "$target" 2>&1)"
+        if ! grep -Eq 'flags=.*runtime' <<<"$CODESIGN_INFO"; then
             echo "error: hardened runtime flag missing on signed target: $target" >&2
             exit 1
         fi

@@ -12,6 +12,24 @@ EXPLICIT_SIGN_IDENTITY=0
 AUTO_SIGN=0
 NOTARIZE_PROFILE=""
 
+resolve_identity_hash_for_authority() {
+    local target_authority="$1"
+    local identities line hash name
+    local pattern='^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"([^"]+)"[[:space:]]*$'
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    while IFS= read -r line; do
+        if [[ "$line" =~ $pattern ]]; then
+            hash="${BASH_REMATCH[1]}"
+            name="${BASH_REMATCH[2]}"
+            if [[ "$name" == "$target_authority" ]]; then
+                printf '%s\n' "$hash"
+                return 0
+            fi
+        fi
+    done <<<"$identities"
+    return 1
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --output)
@@ -103,18 +121,22 @@ if [[ -n "$APP_OUTPUT" ]]; then
     fi
 fi
 
+if [[ "$OUTPUT_DMG" != /* ]]; then
+    OUTPUT_DMG="$PWD/$OUTPUT_DMG"
+fi
+
+if [[ -n "$APP_OUTPUT" && "$APP_OUTPUT" != /* ]]; then
+    APP_OUTPUT="$PWD/$APP_OUTPUT"
+fi
+
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/secretvault-release-dmg.XXXXXX")"
 STAGE_DIR="$WORK_DIR/dmg-stage"
+BUILT_APP="$WORK_DIR/SecretVault.app"
+STAGED_DMG="$WORK_DIR/SecretVault.dmg"
 cleanup() {
     rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
-
-if [[ -n "$APP_OUTPUT" ]]; then
-    BUILT_APP="$APP_OUTPUT"
-else
-    BUILT_APP="$WORK_DIR/SecretVault.app"
-fi
 
 BUNDLE_ARGS=(--release --output "$BUILT_APP")
 if [[ "$UNIVERSAL" -eq 1 ]]; then
@@ -130,13 +152,21 @@ fi
 
 CODESIGN_INFO="$(codesign -dvv "$BUILT_APP" 2>&1)"
 IS_ADHOC=0
-if printf '%s\n' "$CODESIGN_INFO" | grep -q "Signature=adhoc"; then
+if grep -Fq "Signature=adhoc" <<<"$CODESIGN_INFO"; then
     IS_ADHOC=1
 fi
 
-if [[ -n "$NOTARIZE_PROFILE" && "$IS_ADHOC" -eq 1 ]]; then
-    echo "error: --notarize-profile requires a non-ad-hoc Developer ID Application signing identity" >&2
-    exit 1
+LEAF_AUTHORITY="$(sed -nE '/^Authority=/{s/^Authority=//p;q;}' <<<"$CODESIGN_INFO")"
+
+if [[ -n "$NOTARIZE_PROFILE" ]]; then
+    if [[ "$IS_ADHOC" -eq 1 || -z "$LEAF_AUTHORITY" ]]; then
+        echo "error: --notarize-profile requires a Developer ID Application signing identity (detected: ad-hoc)" >&2
+        exit 1
+    fi
+    if [[ "$LEAF_AUTHORITY" != "Developer ID Application:"* ]]; then
+        echo "error: --notarize-profile requires a Developer ID Application signing identity (detected: $LEAF_AUTHORITY)" >&2
+        exit 1
+    fi
 fi
 
 RESOLVED_IDENTITY="-"
@@ -144,10 +174,14 @@ if [[ "$IS_ADHOC" -eq 0 ]]; then
     if [[ "$EXPLICIT_SIGN_IDENTITY" -eq 1 && "$SIGN_IDENTITY" != "-" ]]; then
         RESOLVED_IDENTITY="$SIGN_IDENTITY"
     else
-        RESOLVED_IDENTITY="$(printf '%s\n' "$CODESIGN_INFO" | sed -n 's/^Authority=//p' | head -n 1)"
-        if [[ -z "$RESOLVED_IDENTITY" ]]; then
+        if [[ -z "$LEAF_AUTHORITY" ]]; then
             echo "error: unable to determine signing identity from $BUILT_APP" >&2
             exit 1
+        fi
+        if RESOLVED_HASH="$(resolve_identity_hash_for_authority "$LEAF_AUTHORITY")"; then
+            RESOLVED_IDENTITY="$RESOLVED_HASH"
+        else
+            RESOLVED_IDENTITY="$LEAF_AUTHORITY"
         fi
     fi
 fi
@@ -156,28 +190,48 @@ mkdir -p "$STAGE_DIR"
 ditto "$BUILT_APP" "$STAGE_DIR/SecretVault.app"
 ln -s /Applications "$STAGE_DIR/Applications"
 
-mkdir -p "$(dirname "$OUTPUT_DMG")"
-rm -f "$OUTPUT_DMG"
-
 hdiutil create \
     -volname "Secret Vault" \
     -srcfolder "$STAGE_DIR" \
     -ov \
     -format UDZO \
-    "$OUTPUT_DMG"
+    "$STAGED_DMG"
 
-hdiutil verify "$OUTPUT_DMG"
+hdiutil verify "$STAGED_DMG"
 
 if [[ "$IS_ADHOC" -eq 0 ]]; then
-    codesign --force --timestamp --sign "$RESOLVED_IDENTITY" "$OUTPUT_DMG"
-    codesign --verify --verbose=2 "$OUTPUT_DMG"
+    codesign --force --timestamp --sign "$RESOLVED_IDENTITY" "$STAGED_DMG"
+    codesign --verify --verbose=2 "$STAGED_DMG"
 fi
 
 if [[ -n "$NOTARIZE_PROFILE" ]]; then
-    xcrun notarytool submit "$OUTPUT_DMG" --keychain-profile "$NOTARIZE_PROFILE" --wait
-    xcrun stapler staple "$OUTPUT_DMG"
-    xcrun stapler validate "$OUTPUT_DMG"
-    spctl --assess --type open --context context:primary-signature -vv "$OUTPUT_DMG"
+    xcrun notarytool submit "$STAGED_DMG" --keychain-profile "$NOTARIZE_PROFILE" --wait
+    xcrun stapler staple "$STAGED_DMG"
+    xcrun stapler validate "$STAGED_DMG"
+    spctl --assess --type open --context context:primary-signature -vv "$STAGED_DMG"
 fi
+
+if [[ -n "$APP_OUTPUT" ]]; then
+    APP_PARENT="$(dirname "$APP_OUTPUT")"
+    mkdir -p "$APP_PARENT"
+    APP_PARENT="$(cd "$APP_PARENT" && pwd)"
+    if [[ "$APP_PARENT" == "/" ]]; then
+        APP_OUTPUT="/$(basename "$APP_OUTPUT")"
+    else
+        APP_OUTPUT="$APP_PARENT/$(basename "$APP_OUTPUT")"
+    fi
+    rm -rf "$APP_OUTPUT"
+    mv "$BUILT_APP" "$APP_OUTPUT"
+fi
+
+DMG_PARENT="$(dirname "$OUTPUT_DMG")"
+mkdir -p "$DMG_PARENT"
+DMG_PARENT="$(cd "$DMG_PARENT" && pwd)"
+if [[ "$DMG_PARENT" == "/" ]]; then
+    OUTPUT_DMG="/$(basename "$OUTPUT_DMG")"
+else
+    OUTPUT_DMG="$DMG_PARENT/$(basename "$OUTPUT_DMG")"
+fi
+mv -f "$STAGED_DMG" "$OUTPUT_DMG"
 
 echo "Packaged DMG: $OUTPUT_DMG (universal=$UNIVERSAL, identity=$RESOLVED_IDENTITY, notarized=$([[ -n "$NOTARIZE_PROFILE" ]] && echo yes || echo no))"

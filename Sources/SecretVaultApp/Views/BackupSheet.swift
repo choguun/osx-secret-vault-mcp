@@ -187,6 +187,11 @@ public struct BackupSheet: View {
             return
         }
 
+        guard !passphraseText.isEmpty else {
+            localError = "Passphrase cannot be empty."
+            return
+        }
+
         let passphraseMaterial: SecretMaterial
         do {
             passphraseMaterial = try SecretMaterial(passphraseText)

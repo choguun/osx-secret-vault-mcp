@@ -111,11 +111,11 @@ codesign --verify --deep --strict "$TARGET_APP"
 
 CODESIGN_INFO="$(codesign -dvv "$TARGET_APP" 2>&1)"
 IS_ADHOC=0
-if printf '%s\n' "$CODESIGN_INFO" | grep -q "Signature=adhoc"; then
+if grep -Fq "Signature=adhoc" <<<"$CODESIGN_INFO"; then
     IS_ADHOC=1
     RESOLVED_IDENTITY="-"
 else
-    RESOLVED_IDENTITY="$(printf '%s\n' "$CODESIGN_INFO" | sed -n 's/^Authority=//p' | head -n 1)"
+    RESOLVED_IDENTITY="$(sed -nE '/^Authority=/{s/^Authority=//p;q;}' <<<"$CODESIGN_INFO")"
     if [[ -z "$RESOLVED_IDENTITY" ]]; then
         RESOLVED_IDENTITY="$SIGN_IDENTITY"
     fi
