@@ -3,6 +3,8 @@ import VaultCore
 import VaultDomain
 
 public struct ReconciliationBannerView: View {
+    private static let orphanCleanupModalID = "reconciliationBanner.confirmOrphanCleanup"
+
     @Bindable public var model: VaultAppModel
     @State private var showOrphanIDs = false
     @State private var confirmingOrphanCleanup = false
@@ -128,6 +130,12 @@ public struct ReconciliationBannerView: View {
                 }
             } message: {
                 Text("Permanently remove \(orphanIDs.count) unreferenced \(orphanIDs.count == 1 ? "entry" : "entries") from the macOS Login Keychain. Referenced pool keys are not affected.")
+            }
+            .onChange(of: confirmingOrphanCleanup) { _, isActive in
+                model.setChildModalActive(Self.orphanCleanupModalID, isActive: isActive)
+            }
+            .onDisappear {
+                model.setChildModalActive(Self.orphanCleanupModalID, isActive: false)
             }
         }
     }

@@ -156,6 +156,19 @@ public final class VaultAppModel {
             || isPresentingCreatePool
             || activeBackupSheet != nil
             || pendingKeyReplacement != nil
+            || !activeChildModals.isEmpty
+    }
+
+    public func setChildModalActive(_ identifier: String, isActive: Bool) {
+        if isActive {
+            if !activeChildModals.contains(identifier) {
+                activeChildModals.insert(identifier)
+            }
+        } else {
+            if activeChildModals.contains(identifier) {
+                activeChildModals.remove(identifier)
+            }
+        }
     }
 
     public var selectedSection: SidebarSection?
@@ -180,6 +193,7 @@ public final class VaultAppModel {
     private let clock: @Sendable () -> Date
 
     private var busyCount = 0
+    private var activeChildModals: Set<String> = []
     private var revealGeneration: UInt64 = 0
     private var cooldownTickerGeneration: UInt64 = 0
     private var sessionExpiryGeneration: UInt64 = 0
@@ -610,8 +624,9 @@ public final class VaultAppModel {
         loginItemManager.openSystemSettings()
     }
 
-    public func testMCPBridge() async {
+    public func testMCPBridge(timeoutSeconds: TimeInterval = 5) async {
         guard bridgeHealthCheck != .running else { return }
+        guard !Task.isCancelled else { return }
         guard case .running(let socketPath) = mcpStatus.state else {
             bridgeHealthCheck = .failed("MCP server is not listening.")
             return
@@ -624,11 +639,28 @@ public final class VaultAppModel {
         }
 
         bridgeHealthCheck = .running
+        defer {
+            if bridgeHealthCheck == .running {
+                bridgeHealthCheck = .idle
+            }
+        }
         let socketRawPath = socketPath.rawValue
+        let effectiveTimeout = max(0.05, timeoutSeconds)
+        let terminateGrace = min(0.5, effectiveTimeout)
         let result = await Task.detached(priority: .userInitiated) {
-            Self.runBridgeHealthCheck(bridgeURL: bridgeFileURL, socketPath: socketRawPath)
+            Self.runBridgeHealthCheck(
+                bridgeURL: bridgeFileURL,
+                socketPath: socketRawPath,
+                timeoutSeconds: effectiveTimeout,
+                terminateGraceSeconds: terminateGrace
+            )
         }.value
-        guard !Task.isCancelled else { return }
+        if Task.isCancelled {
+            if bridgeHealthCheck == .running {
+                bridgeHealthCheck = .idle
+            }
+            return
+        }
         bridgeHealthCheck = result
     }
 
@@ -647,10 +679,14 @@ public final class VaultAppModel {
         return nil
     }
 
-    private nonisolated static func runBridgeHealthCheck(
+    internal nonisolated static func runBridgeHealthCheck(
         bridgeURL: URL,
-        socketPath: String
+        socketPath: String,
+        timeoutSeconds: TimeInterval = 5,
+        terminateGraceSeconds: TimeInterval = 0.5
     ) -> BridgeHealthCheckState {
+        let effectiveTimeout = max(0.05, timeoutSeconds)
+        let effectiveGrace = max(0.05, terminateGraceSeconds)
         let start = ContinuousClock.now
         let process = Process()
         process.executableURL = bridgeURL
@@ -706,17 +742,19 @@ public final class VaultAppModel {
             stderrBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
         }
 
-        if exited.wait(timeout: .now() + .seconds(5)) == .timedOut {
+        if exited.wait(timeout: .now() + effectiveTimeout) == .timedOut {
             process.terminate()
-            _ = exited.wait(timeout: .now() + .milliseconds(500))
-            if process.isRunning {
+            if exited.wait(timeout: .now() + effectiveGrace) == .timedOut, process.isRunning {
                 let pid = process.processIdentifier
                 if pid > 0 {
                     _ = Darwin.kill(pid, SIGKILL)
-                    _ = exited.wait(timeout: .now() + .milliseconds(500))
+                    _ = exited.wait(timeout: .now() + effectiveGrace)
                 }
             }
-            return .failed("Bridge timed out after 5s.")
+            let timeoutDescription = effectiveTimeout.rounded() == effectiveTimeout
+                ? "\(Int(effectiveTimeout))s"
+                : "\(effectiveTimeout)s"
+            return .failed("Bridge timed out after \(timeoutDescription).")
         }
 
         _ = ioGroup.wait(timeout: .now() + .seconds(1))

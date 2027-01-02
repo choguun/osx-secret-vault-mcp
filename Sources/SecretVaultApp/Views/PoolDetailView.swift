@@ -33,6 +33,10 @@ public struct PoolDetailView: View {
         pool.slots.filter { PoolStateMachine.isEligible($0, at: model.displayNow) }.count
     }
 
+    private func modalID(_ suffix: String) -> String {
+        "poolDetail.\(pool.id.rawValue.uuidString).\(suffix)"
+    }
+
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -90,6 +94,28 @@ public struct PoolDetailView: View {
             }
         } message: { slot in
             Text("Delete '\(slot.label)' (\(slot.fingerprint.maskedDisplay)) from '\(pool.displayName)'? Its secret will be permanently removed from the macOS Login Keychain.")
+        }
+        .onChange(of: showingEditPool) { _, isActive in
+            model.setChildModalActive(modalID("editPool"), isActive: isActive)
+        }
+        .onChange(of: showingAddKey) { _, isActive in
+            model.setChildModalActive(modalID("addKey"), isActive: isActive)
+        }
+        .onChange(of: editingSlot != nil) { _, isActive in
+            model.setChildModalActive(modalID("editSlot"), isActive: isActive)
+        }
+        .onChange(of: confirmingDeletePool) { _, isActive in
+            model.setChildModalActive(modalID("deletePool"), isActive: isActive)
+        }
+        .onChange(of: keyPendingDeletion != nil) { _, isActive in
+            model.setChildModalActive(modalID("deleteKey"), isActive: isActive)
+        }
+        .onDisappear {
+            model.setChildModalActive(modalID("editPool"), isActive: false)
+            model.setChildModalActive(modalID("addKey"), isActive: false)
+            model.setChildModalActive(modalID("editSlot"), isActive: false)
+            model.setChildModalActive(modalID("deletePool"), isActive: false)
+            model.setChildModalActive(modalID("deleteKey"), isActive: false)
         }
     }
 

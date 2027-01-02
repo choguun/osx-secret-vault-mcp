@@ -1048,6 +1048,23 @@ final class VaultAppModelTests: XCTestCase {
         model.pendingKeyReplacement = nil
         XCTAssertFalse(model.isModalOrApprovalActive)
 
+        model.setChildModalActive("poolDetail.editPool", isActive: false)
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.setChildModalActive("poolDetail.editPool", isActive: true)
+        model.setChildModalActive("poolDetail.editPool", isActive: true)
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.setChildModalActive("poolDetail.editPool", isActive: false)
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
+        model.setChildModalActive("poolDetail.addKey", isActive: true)
+        model.setChildModalActive("reconciliationBanner.confirmOrphanCleanup", isActive: true)
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.setChildModalActive("poolDetail.addKey", isActive: false)
+        XCTAssertTrue(model.isModalOrApprovalActive)
+        model.setChildModalActive("reconciliationBanner.confirmOrphanCleanup", isActive: false)
+        XCTAssertFalse(model.isModalOrApprovalActive)
+
         let peer = AgentPeer(
             pid: 4242,
             executablePath: "/usr/local/bin/codex",
@@ -1151,6 +1168,172 @@ final class VaultAppModelTests: XCTestCase {
         } else {
             XCTFail("Expected bridgeHealthCheck .failed when host stopped, got \(model.bridgeHealthCheck)")
         }
+    }
+
+    func testMCPBridgeCancellationRecoveryAndConcurrentDeduplication() async throws {
+        let shortID = String(UUID().uuidString.lowercased().prefix(8))
+        let tempDir = URL(fileURLWithPath: "/tmp/sv-hcc-\(shortID)", isDirectory: true)
+        let serviceName = "com.choguun.osx-secret-vault-mcp.hcc.\(shortID)"
+        defer {
+            try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let countFile = tempDir.appendingPathComponent("calls.log")
+        let fakeBridgeURL = tempDir.appendingPathComponent("fake-bridge.sh")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "--warmup" ]; then exit 0; fi
+        printf 'call\\n' >> '\(countFile.path)'
+        /bin/sleep 0.12
+        printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}'
+        printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"}]}}'
+        """
+        try Data(script.utf8).write(to: fakeBridgeURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBridgeURL.path)
+        let warmup = Process()
+        warmup.executableURL = fakeBridgeURL
+        warmup.arguments = ["--warmup"]
+        try warmup.run()
+        warmup.waitUntilExit()
+
+        let vault = try await Vault.live(
+            appSupportDirectory: tempDir,
+            keychainService: serviceName,
+            biometricEnabled: false
+        )
+        let socketPath = try AbsoluteFilePath(tempDir.appendingPathComponent("run/v.sock").path)
+        let bridgePath = try AbsoluteFilePath(fakeBridgeURL.path)
+        let host = MCPServerHost(
+            vault: vault,
+            socketPath: socketPath,
+            expectedBridgeExecutablePath: bridgePath
+        )
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let model = VaultAppModel(
+            vault: vault,
+            mcpHost: host,
+            bridgePath: bridgePath,
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver())
+        )
+        defer { model.stopObserving() }
+        await model.refreshFromVault()
+
+        let cancelledTask = Task {
+            await model.testMCPBridge(timeoutSeconds: 1.0)
+        }
+        let runningDeadline = ContinuousClock.now + .seconds(1)
+        while ContinuousClock.now < runningDeadline && model.bridgeHealthCheck != .running {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.bridgeHealthCheck, .running)
+        cancelledTask.cancel()
+        await cancelledTask.value
+        XCTAssertEqual(model.bridgeHealthCheck, .idle)
+
+        try? FileManager.default.removeItem(at: countFile)
+
+        let primaryTask = Task {
+            await model.testMCPBridge(timeoutSeconds: 1.0)
+        }
+        let dedupDeadline = ContinuousClock.now + .seconds(1)
+        while ContinuousClock.now < dedupDeadline && model.bridgeHealthCheck != .running {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.bridgeHealthCheck, .running)
+
+        await model.testMCPBridge(timeoutSeconds: 1.0)
+        XCTAssertEqual(model.bridgeHealthCheck, .running)
+
+        await primaryTask.value
+        if case .succeeded(let toolCount, let elapsedMs) = model.bridgeHealthCheck {
+            XCTAssertEqual(toolCount, 4)
+            XCTAssertGreaterThanOrEqual(elapsedMs, 1)
+        } else {
+            XCTFail("Expected .succeeded after recovery and deduplication, got \(model.bridgeHealthCheck)")
+        }
+
+        let callLog = try String(contentsOf: countFile, encoding: .utf8)
+        let callLines = callLog.split(separator: "\n")
+        XCTAssertEqual(callLines.count, 1)
+    }
+
+    func testMCPBridgeEscalatesToSIGKILLWhenBridgeIgnoresSIGTERM() async throws {
+        let shortID = String(UUID().uuidString.lowercased().prefix(8))
+        let tempDir = URL(fileURLWithPath: "/tmp/sv-hck-\(shortID)", isDirectory: true)
+        let serviceName = "com.choguun.osx-secret-vault-mcp.hck.\(shortID)"
+        defer {
+            try? LoginKeychainStore(serviceName: serviceName).deleteAllForService()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let termMarker = tempDir.appendingPathComponent("term.log")
+        let pidFile = tempDir.appendingPathComponent("bridge.pid")
+        let stubBridgeURL = tempDir.appendingPathComponent("ignore-term-bridge.sh")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "--warmup" ]; then exit 0; fi
+        trap 'printf "term\\n" >> "\(termMarker.path)"' TERM
+        printf '%d\\n' "$$" > "\(pidFile.path)"
+        while :; do
+            /bin/sleep 0.02
+        done
+        """
+        try Data(script.utf8).write(to: stubBridgeURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubBridgeURL.path)
+        let warmup = Process()
+        warmup.executableURL = stubBridgeURL
+        warmup.arguments = ["--warmup"]
+        try warmup.run()
+        warmup.waitUntilExit()
+
+        let vault = try await Vault.live(
+            appSupportDirectory: tempDir,
+            keychainService: serviceName,
+            biometricEnabled: false
+        )
+        let socketPath = try AbsoluteFilePath(tempDir.appendingPathComponent("run/v.sock").path)
+        let bridgePath = try AbsoluteFilePath(stubBridgeURL.path)
+        let host = MCPServerHost(
+            vault: vault,
+            socketPath: socketPath,
+            expectedBridgeExecutablePath: bridgePath
+        )
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let model = VaultAppModel(
+            vault: vault,
+            mcpHost: host,
+            bridgePath: bridgePath,
+            clipboardGuard: ClipboardGuard(driver: InMemoryPasteboardDriver())
+        )
+        defer { model.stopObserving() }
+        await model.refreshFromVault()
+
+        let start = ContinuousClock.now
+        await model.testMCPBridge(timeoutSeconds: 0.15)
+        let elapsed = ContinuousClock.now - start
+
+        if case .failed(let message) = model.bridgeHealthCheck {
+            XCTAssertTrue(message.contains("timed out"), "Unexpected failure message: \(message)")
+        } else {
+            XCTFail("Expected timed out .failed state, got \(model.bridgeHealthCheck)")
+        }
+        XCTAssertLessThan(elapsed, .seconds(1))
+
+        let termContents = try String(contentsOf: termMarker, encoding: .utf8)
+        XCTAssertTrue(termContents.contains("term"))
+
+        let pidString = try String(contentsOf: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = try XCTUnwrap(pid_t(pidString))
+        XCTAssertEqual(Darwin.kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
     }
 
     func testLaunchOptionsParsesKnownFlagsAndIgnoresLaunchServicesFlags() {
