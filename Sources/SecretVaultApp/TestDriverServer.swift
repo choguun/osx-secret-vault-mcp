@@ -958,6 +958,20 @@ internal final class TestDriverServer: @unchecked Sendable {
 
     @MainActor
     private func handleRevokeSessions(_ payload: [String: Any]) async -> [String: Any] {
+        if let rawSessionID = payload["session_id"], !(rawSessionID is NSNull) {
+            guard let sessionIDString = rawSessionID as? String,
+                  let uuid = UUID(uuidString: sessionIDString)
+            else {
+                return ["ok": false, "error": "Invalid 'session_id' UUID"]
+            }
+            let removed = await appModel.revokeApprovalSession(id: ApprovalSessionID(uuid))
+            return [
+                "ok": true,
+                "removed": removed,
+                "active_session_count": appModel.activeSessions.count,
+            ]
+        }
+
         let targetPoolID: PoolID?
         if let slugRaw = payload["pool_slug"] as? String, !slugRaw.isEmpty {
             guard let slug = try? PoolSlug(slugRaw),

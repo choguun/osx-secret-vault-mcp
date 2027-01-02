@@ -485,6 +485,24 @@ public final class VaultAppModel {
     }
 
     @discardableResult
+    public func revokeApprovalSession(id: ApprovalSessionID) async -> Bool {
+        let existing = activeSessions.first(where: { $0.id == id })
+        var removed = false
+        let ok = await run { vault in
+            removed = await vault.revokeApprovalSession(id: id)
+        }
+        guard ok else { return false }
+        if removed {
+            if let existing {
+                showStatusMessage("Revoked session for \(existing.agentDisplayName) (PID \(existing.grantKey.pid)) on '\(existing.poolSlug.rawValue)'")
+            } else {
+                showStatusMessage("Revoked approval session")
+            }
+        }
+        return removed
+    }
+
+    @discardableResult
     public func deleteOrphanedKeychainItems(_ keyIDs: [KeyID]) async -> Bool {
         guard !keyIDs.isEmpty else { return true }
         let ok = await run { vault in

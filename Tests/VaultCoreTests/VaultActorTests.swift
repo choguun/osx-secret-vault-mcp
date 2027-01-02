@@ -177,6 +177,7 @@ private actor ControllableApprovalGate: ApprovalGate {
     private var waitingForEnterContinuation: CheckedContinuation<Void, Never>?
     var suspendNextAuthorize = false
     var revokedPoolIDs: [PoolID?] = []
+    var revokedSessionIDs: [ApprovalSessionID] = []
     var recordedPolicies: [MCPAccessPolicy] = []
 
     func setNextDecision(_ decision: ApprovalDecision) {
@@ -223,6 +224,11 @@ private actor ControllableApprovalGate: ApprovalGate {
 
     func revokeSessions(for poolID: PoolID?) async {
         revokedPoolIDs.append(poolID)
+    }
+
+    func revokeSession(id: ApprovalSessionID) async -> Bool {
+        revokedSessionIDs.append(id)
+        return true
     }
 }
 
@@ -1393,5 +1399,62 @@ final class VaultActorTests: XCTestCase {
         let eventsAfterPersistFail = try await persistFailHarness.vault.recentAuditEvents(limit: 5, poolID: persistPool.id)
         XCTAssertEqual(eventsAfterPersistFail.first?.action, .envSyncFailed)
         XCTAssertTrue(eventsAfterPersistFail.first?.detail?.hasPrefix("state_persist_failed:") == true)
+    }
+
+    func testRevokeSingleApprovalSessionLeavesOtherPIDOnSamePoolAuthorized() async throws {
+        let clock = MutableClock()
+        let confirmCounter = OperationRecorder()
+        let gate = LocalAuthApprovalGate(
+            clock: clock,
+            biometricEnabled: false,
+            confirmHandler: { request in
+                confirmCounter.record("confirm:\(request.peer.pid)")
+                return .approveForSession
+            }
+        )
+        let harness = makeHarness(approvalGate: gate)
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("shared-pool"),
+                displayName: "Shared Pool",
+                accessPolicy: .requireApprovalPerSession(duration: .oneHour)
+            )
+        )
+        _ = try await harness.vault.addKey(
+            poolID: pool.id,
+            label: "Primary",
+            secret: try SecretMaterial("sk-shared-session-111122223333")
+        )
+
+        let peerA = makePeer(pid: 101)
+        let peerB = makePeer(pid: 202)
+        _ = try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: .mcpAgent(peerA))
+        _ = try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: .mcpAgent(peerB))
+        XCTAssertEqual(confirmCounter.all(), ["confirm:101", "confirm:202"])
+
+        let activeBefore = await harness.vault.activeApprovalSessions()
+        XCTAssertEqual(activeBefore.count, 2)
+        let sessionA = try XCTUnwrap(activeBefore.first { $0.grantKey.pid == 101 })
+        let sessionB = try XCTUnwrap(activeBefore.first { $0.grantKey.pid == 202 })
+
+        let removed = await harness.vault.revokeApprovalSession(id: sessionA.id)
+        XCTAssertTrue(removed)
+
+        let removedAgain = await harness.vault.revokeApprovalSession(id: sessionA.id)
+        XCTAssertFalse(removedAgain)
+
+        let activeAfter = await harness.vault.activeApprovalSessions()
+        XCTAssertEqual(activeAfter.map(\.id), [sessionB.id])
+
+        _ = try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: .mcpAgent(peerB))
+        XCTAssertEqual(confirmCounter.all(), ["confirm:101", "confirm:202"])
+
+        _ = try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: .mcpAgent(peerA))
+        XCTAssertEqual(confirmCounter.all(), ["confirm:101", "confirm:202", "confirm:101"])
+
+        let auditEvents = try await harness.vault.recentAuditEvents(limit: 10, poolID: pool.id)
+        let revocationEvents = auditEvents.filter { $0.action == .approvalSessionsRevoked }
+        XCTAssertEqual(revocationEvents.count, 1)
+        XCTAssertEqual(revocationEvents.first?.detail, "session=\(sessionA.id.rawValue.uuidString)")
     }
 }

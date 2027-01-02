@@ -791,6 +791,26 @@ public actor Vault {
         )
     }
 
+    @discardableResult
+    public func revokeApprovalSession(id: ApprovalSessionID) async -> Bool {
+        let existing = await dependencies.approvalGate.activeSessions().first(where: { $0.id == id })
+        let removed = await dependencies.approvalGate.revokeSession(id: id)
+        if removed {
+            await dependencies.auditLog.append(
+                AuditEvent(
+                    timestamp: dependencies.clock.now(),
+                    caller: .humanApp,
+                    poolID: existing?.poolID,
+                    poolSlug: existing?.poolSlug,
+                    action: .approvalSessionsRevoked,
+                    outcome: .succeeded,
+                    detail: "session=\(id.rawValue.uuidString)"
+                )
+            )
+        }
+        return removed
+    }
+
     public func listVisiblePools(caller: CallerIdentity) async -> [PoolSummary] {
         let now = dependencies.clock.now()
         return pools
