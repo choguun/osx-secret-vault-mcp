@@ -1,6 +1,6 @@
 # Secret Vault
 
-Secret Vault is a native SwiftUI macOS app that stores API key pools in the macOS Login Keychain. It serves active keys to local AI coding agents over a zero-dependency MCP server. When a key hits a rate limit or quota cap, the agent reports the failure and receives the next healthy key. Secret Vault then puts the failed key into cooldown and syncs configured `.env` files atomically.
+Secret Vault is a native SwiftUI macOS app that stores API key pools in the macOS Login Keychain. It gives local AI coding agents active keys over a zero-dependency MCP server. When a key hits a rate limit or quota cap, the agent reports the failure and receives the next healthy key. Secret Vault puts the failed key into cooldown and syncs configured `.env` files atomically.
 
 ## Requirements
 
@@ -30,20 +30,48 @@ To install into a custom directory, pass `--dest`.
 scripts/install-app.sh --dest "$HOME/Applications"
 ```
 
+Pass `--universal` to build fat `arm64` and `x86_64` binaries for both `SecretVault` and `secret-vault-mcp`.
+
+```bash
+scripts/install-app.sh --universal --auto-sign
+```
+
 ### Keep Keychain permissions stable across rebuilds
 
-By default, `scripts/bundle-app.sh` and `scripts/install-app.sh` sign the bundle with ad-hoc identity `-`. Each ad-hoc rebuild changes the binary CDHash, so the macOS Login Keychain can prompt again on items from an earlier build. To keep Keychain ACLs stable across rebuilds, list your signing identities and pass an Apple Development or self-signed certificate.
+By default, `scripts/bundle-app.sh` and `scripts/install-app.sh` sign the bundle with ad-hoc identity `-`. Each ad-hoc rebuild changes the binary CDHash, so the macOS Login Keychain can prompt again on items created by an earlier build.
+
+Pass `--auto-sign` to pick the first valid `Developer ID Application` certificate or, if none exists, the first valid `Apple Development` certificate from `security find-identity -v -p codesigning`. If neither certificate is present, `--auto-sign` prints a warning to `stderr` and falls back to `-`. Whenever a non-ad-hoc identity signs the bundle, `scripts/bundle-app.sh` enables Hardened Runtime (`--options runtime --timestamp`) on both `secret-vault-mcp` and `SecretVault.app`, then verifies the `runtime` flag with `codesign -dvv`.
+
+To pick a specific certificate manually, list your valid identities and pass `--sign-identity` or export `CODESIGN_IDENTITY`.
 
 ```bash
 security find-identity -v -p codesigning
-scripts/install-app.sh --sign-identity "Apple Development: Your Name (TEAMID)"
+scripts/install-app.sh --sign-identity "<identity-hash-or-name>"
 ```
 
-You can also set `CODESIGN_IDENTITY` in your environment before you run `scripts/install-app.sh`.
+## Package and notarize a DMG
+
+Run `scripts/release-dmg.sh` to build a release bundle, stage `SecretVault.app` alongside an `Applications` symlink, and create a compressed UDZO disk image.
+
+```bash
+scripts/release-dmg.sh --universal --auto-sign --output .build/SecretVault.dmg
+```
+
+If the app uses a non-ad-hoc signing identity, `scripts/release-dmg.sh` signs the DMG with `codesign --force --timestamp`. To submit the signed DMG to Apple notarization, staple the ticket, and assess Gatekeeper acceptance with `spctl`, store your credentials in an `xcrun notarytool` keychain profile and pass `--notarize-profile`.
+
+```bash
+scripts/release-dmg.sh \
+	--universal \
+	--sign-identity "<developer-id-application-identity>" \
+	--notarize-profile "<notarytool-keychain-profile>" \
+	--output .build/SecretVault.dmg
+```
 
 ## Configure MCP clients
 
-Secret Vault bundles `secret-vault-mcp` at `SecretVault.app/Contents/MacOS/secret-vault-mcp`. When a coding agent starts `secret-vault-mcp` over `stdio`, the bridge connects to the `0600` Unix domain socket that `SecretVault` hosts. If `SecretVault.app` is not running, `secret-vault-mcp` runs `/usr/bin/open -g -a` to launch `SecretVault.app` without bringing it to the foreground.
+Secret Vault bundles `secret-vault-mcp` at `SecretVault.app/Contents/MacOS/secret-vault-mcp`. When a coding agent starts `secret-vault-mcp` over `stdio`, the bridge connects to the `0600` Unix domain socket that `SecretVault` hosts.
+
+If `SecretVault.app` is not running, `secret-vault-mcp` runs `/usr/bin/open -g -a <bundle> --args --background` with a minimal environment so agent environment variables never reach the vault process. `SecretVault` starts as an accessory menu bar app without opening a window or stealing focus. Approval prompts still promote the app to `.regular` and present the main window. To open the window later, click the menu bar icon, click the Dock icon, or open `SecretVault.app` again.
 
 Open **MCP Setup** inside Secret Vault to copy the configuration for your installed bundle path. You can also add one of the snippets below manually.
 
@@ -98,6 +126,15 @@ Add the server block to `~/.gemini/antigravity/mcp_config.json`.
 }
 ```
 
+## Manage runtime behavior
+
+Secret Vault includes four operational controls in the desktop UI.
+
+- **Launch at Login.** In **MCP Setup**, toggle **Launch at Login** to register or unregister `SecretVault.app` through `SMAppService.mainApp`. If macOS requires confirmation, click **Open System Settings** to approve the login item. Launch at Login requires running from an installed `.app` bundle.
+- **Per-session revocation.** In **MCP Setup** or on a pool detail view, revoke a single active agent approval session by its session entry, revoke all sessions for one pool, or revoke every active session at once.
+- **Per-pool rotation circuit breaker.** Configure a maximum rotation count and sliding window on any pool to stop runaway retry loops. When a pool hits its limit, `report_quota_exhausted` returns `circuit_breaker_open` with a retry delay. Click **Reset Breaker** in the pool header to clear the window early.
+- **Encrypted backups.** In **MCP Setup**, click **Export Backup...** to write all pools and Login Keychain secrets to a `0600` `.svbackup` file encrypted with AES-256-GCM and a 600,000-iteration PBKDF2-HMAC-SHA256 key. Click **Import Backup...** to decrypt a `.svbackup` file in **Merge** mode (keeps existing pools and skips colliding slugs or `.env` targets) or **Replace All** mode (replaces all pools, replaces Keychain keys, and revokes active approval sessions).
+
 ## MCP tool reference
 
 `MCPServerHost` speaks JSON-RPC 2.0 over newline-delimited frames of up to 1 MiB per line. It negotiates MCP protocol versions `2025-03-26` and `2024-11-05`. Every tool omits raw secret values from list and status payloads. Every response also omits full host `.env` file paths.
@@ -105,24 +142,33 @@ Add the server block to `~/.gemini/antigravity/mcp_config.json`.
 | Tool | Required arguments | Optional arguments | Purpose |
 | --- | --- | --- | --- |
 | `list_pools` | None | None | List pools visible to MCP agents with readiness counts and policy tags. |
-| `get_pool_status` | `pool` | None | Return slot health, cooldown deadlines, active key metadata, and sanitized `.env` sync status for one pool. |
+| `get_pool_status` | `pool` | None | Return slot health, cooldown deadlines, active key metadata, circuit breaker state, and sanitized `.env` sync status for one pool. |
 | `get_secret` | `pool` | None | Return the active secret, `key_id`, `label`, masked `fingerprint`, `epoch`, and sanitized `.env` sync status. |
 | `report_quota_exhausted` | `pool`, `key_id` | `observed_epoch`, `retry_after_seconds`, `reset_at`, `reason` | Put the failed key into cooldown or permanent exhaustion, rotate idempotently to the next healthy key, sync `.env` targets, and return the active secret. |
 
 Valid values for `reason` in `report_quota_exhausted` are `rate_limit_429`, `quota_exceeded`, `billing_disabled`, `invalid_auth_401`, and `manual`. Both `billing_disabled` and `invalid_auth_401` mark the key permanently exhausted until you reset or replace it in the app.
 
-Tool errors set `isError` to `true` and return structured JSON error codes that include `pool_not_found`, `key_not_found`, `pool_exhausted`, `approval_denied`, `approval_timed_out`, `keychain_missing_secret`, `keychain_error`, and `invalid_argument`. Hidden pools return the same `pool_not_found` error as nonexistent slugs to prevent pool enumeration.
+Tool errors set `isError` to `true` and return structured JSON error codes that include `pool_not_found`, `key_not_found`, `pool_exhausted`, `circuit_breaker_open`, `approval_denied`, `approval_timed_out`, `keychain_missing_secret`, `keychain_error`, and `invalid_argument`. Hidden pools return the same `pool_not_found` error as nonexistent slugs to prevent pool enumeration.
 
 ## Security architecture
 
-Secret Vault enforces six security controls across the app bundle, Keychain storage, Unix socket, and `.env` sync.
+Secret Vault enforces seven security controls across the app bundle, Keychain storage, Unix socket, and `.env` sync.
 
-- **Single-process Keychain ownership.** Inside `SecretVault.app`, only `SecretVault` links `Security.framework` and `LocalAuthentication.framework` through `VaultCore`. The `secret-vault-mcp` executable links neither framework. Neither `SecretVaultApp` nor `SecretVaultBridge` imports either framework directly.
+- **Single-process Keychain ownership.** Inside `SecretVault.app`, only `SecretVault` links `Security.framework` and `LocalAuthentication.framework` through `VaultCore`. The `secret-vault-mcp` executable links neither framework. Neither `SecretVaultApp` nor `SecretVaultBridge` imports `Security`, `LocalAuthentication`, `CryptoKit`, or `CommonCrypto`.
+- **Release-only test driver stripping.** `TestDriverServer` and its test flags (`--test-driver-socket`, `--simulate-touch-id`, and `--approval-timeout-seconds`) compile only under `#if DEBUG`. Release builds always enforce biometric approval and the 60-second approval timeout.
 - **Local Login Keychain storage.** `LoginKeychainStore` writes secrets as `kSecClassGenericPassword` items with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. `vault-state.json` and `audit.jsonl` have mode `0600` and store only masked `KeyFingerprint` hints.
 - **Peer-authenticated Unix socket.** `MCPServerHost` listens on a `0600` Unix domain socket named `v.sock` inside a `0700` directory. If the Application Support path exceeds the 103-byte `sun_path` limit, `VaultPaths` falls back to `/tmp/sv-<uid>/v.sock`. `PeerAuthenticator` verifies UID equality with `LOCAL_PEERCRED` and resolves the caller executable with `LOCAL_PEERTOKEN` and `proc_pidpath_audittoken`. If `LOCAL_PEERTOKEN` is unavailable, `PeerAuthenticator` falls back to `LOCAL_PEERPID` and `proc_pidpath`. When a connection arrives through the bundled `secret-vault-mcp` bridge, `PeerAuthenticator` attributes the call to the parent process.
-- **Touch ID approval and session isolation.** Pools that use **Approve Each Time** or **Approve Per Session** open a FIFO `ApprovalPromptSheet`. Each sheet displays the verified executable path, PID, pool, operation, and any failure details. Confirmation triggers out-of-process macOS Touch ID or login password authentication through `LAContext`. `Vault` keeps session grants in memory only and keys them by `(PoolID, PID, executablePath)`. `Vault` clears all session grants on manual revoke, TTL expiry, app quit, the `com.apple.screenIsLocked` notification, display sleep, or system sleep.
-- **Safe `.env` synchronization.** `AtomicEnvFileSyncer` refuses symlinks with `O_NOFOLLOW`, preserves existing file modes, skips unchanged writes, and rejects multiline secrets. It writes updates through a sibling temp file with `fsync` and atomic `rename`.
+- **Touch ID approval and session isolation.** Pools that use **Approve Each Time** or **Approve Per Session** open a FIFO `ApprovalPromptSheet`. Each sheet displays the verified executable path, PID, pool, operation, and any failure details. Confirmation triggers out-of-process macOS Touch ID or login password authentication through `LAContext`. `Vault` keeps session grants in memory only and keys them by `(PoolID, PID, executablePath)`. `Vault` clears session grants on single-session revoke, pool revoke, global revoke, TTL expiry, app quit, the `com.apple.screenIsLocked` notification, display sleep, or system sleep.
+- **Safe file synchronization and backups.** `AtomicEnvFileSyncer` refuses symlinks with `O_NOFOLLOW`, preserves existing file modes, skips unchanged writes, and rejects multiline secrets. Backup reads open files with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` and reject non-regular files. Both `.env` writes and `.svbackup` exports use sibling temp files with `fsync` and atomic `rename`.
 - **Non-destructive startup reconciliation.** On boot, `Vault` compares `vault-state.json` against attribute-only Keychain listings. `ReconciliationBannerView` flags missing Keychain items for one-click secret replacement and lists orphaned Keychain accounts for user-confirmed cleanup without silent deletion.
+
+## Verify physical Touch ID
+
+Automated tests cannot press a physical Touch ID sensor. Run this 15-second check once after you install a signed release build.
+
+1. Open `/Applications/SecretVault.app`, create a pool with the **Approve Each Time** policy, and add one test key.
+2. Request the active secret through `secret-vault-mcp` from a terminal.
+3. Click **Approve Once** in the approval sheet and verify that the macOS Touch ID or password sheet appears and releases the secret only after you authenticate.
 
 ## Run local checks
 
@@ -139,8 +185,9 @@ Run `VaultDomainTests`, `VaultCoreTests`, `VaultMCPTests`, and `SecretVaultAppTe
 swift test -Xswiftc -warnings-as-errors
 ```
 
-Verify that neither `SecretVaultApp` nor `SecretVaultBridge` imports `Security` or `LocalAuthentication`.
+Verify that neither `SecretVaultApp` nor `SecretVaultBridge` imports restricted crypto or Keychain frameworks and that `VaultDomain` imports only `Foundation`.
 
 ```bash
-! rg "import (Security|LocalAuthentication)" Sources/SecretVaultApp Sources/SecretVaultBridge
+! rg "import (Security|LocalAuthentication|CryptoKit|CommonCrypto)" Sources/SecretVaultApp Sources/SecretVaultBridge
+rg "^import " Sources/VaultDomain
 ```
