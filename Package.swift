@@ -10,7 +10,10 @@ let package = Package(
     products: [
         .library(name: "VaultDomain", targets: ["VaultDomain"]),
         .library(name: "VaultCore", targets: ["VaultCore"]),
+        .library(name: "VaultMCP", targets: ["VaultMCP"]),
         .executable(name: "VaultCoreProbe", targets: ["VaultCoreProbe"]),
+        .executable(name: "secret-vault-mcp", targets: ["SecretVaultBridge"]),
+        .executable(name: "VaultMCPHostCLI", targets: ["VaultMCPHostCLI"]),
     ],
     targets: [
         .target(
@@ -20,9 +23,21 @@ let package = Package(
             name: "VaultCore",
             dependencies: ["VaultDomain"]
         ),
+        .target(
+            name: "VaultMCP",
+            dependencies: ["VaultDomain", "VaultCore"]
+        ),
         .executableTarget(
             name: "VaultCoreProbe",
             dependencies: ["VaultDomain", "VaultCore"]
+        ),
+        .executableTarget(
+            name: "SecretVaultBridge",
+            dependencies: []
+        ),
+        .executableTarget(
+            name: "VaultMCPHostCLI",
+            dependencies: ["VaultDomain", "VaultCore", "VaultMCP"]
         ),
         .testTarget(
             name: "VaultDomainTests",
@@ -31,6 +46,10 @@ let package = Package(
         .testTarget(
             name: "VaultCoreTests",
             dependencies: ["VaultDomain", "VaultCore"]
+        ),
+        .testTarget(
+            name: "VaultMCPTests",
+            dependencies: ["VaultDomain", "VaultCore", "VaultMCP"]
         ),
     ]
 )
