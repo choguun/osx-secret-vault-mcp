@@ -580,6 +580,18 @@ internal enum MCPTool: String, CaseIterable, Sendable {
                 isError: true
             )
 
+        case .rotationCircuitBreakerOpen(let pool, let retryAfterSeconds, let windowLimit):
+            return MCPToolCallResult(
+                payload: .object([
+                    "code": .string("circuit_breaker_open"),
+                    "pool": .string(pool.rawValue),
+                    "retry_after_seconds": .int(Int64(retryAfterSeconds)),
+                    "window_limit": .int(Int64(windowLimit)),
+                    "message": .string("Rotation circuit breaker is open for pool"),
+                ]),
+                isError: true
+            )
+
         case .approvalDenied(let reason):
             switch reason {
             case .userRejected:
@@ -637,7 +649,8 @@ internal enum MCPTool: String, CaseIterable, Sendable {
 
         case .envPatch, .duplicatePoolID, .duplicatePoolSlug, .duplicateEnvSyncTarget,
              .duplicateKeyID, .keyNotEligible, .invalidKeyReorder,
-             .staleSnapshotSchema, .storageError:
+             .staleSnapshotSchema, .storageError,
+             .backupPassphraseTooShort, .backupInvalidFormat, .backupDecryptionFailed:
             return MCPToolCallResult(
                 payload: .object([
                     "code": .string("internal_error"),

@@ -105,7 +105,7 @@ public struct ActiveSessionsSectionView: View {
 
             Button {
                 Task {
-                    await model.revokeApprovalSessions(poolID: session.poolID)
+                    await model.revokeApprovalSession(id: session.id)
                 }
             } label: {
                 Text("Revoke")
@@ -113,7 +113,7 @@ public struct ActiveSessionsSectionView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(model.isBusy)
-            .help("Revoke session grant for \(session.poolSlug.rawValue)")
+            .help("Revoke session grant for \(session.agentDisplayName) (PID \(session.grantKey.pid)) on \(session.poolSlug.rawValue)")
         }
         .padding(10)
         .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8, style: .continuous))

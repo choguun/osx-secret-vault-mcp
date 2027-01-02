@@ -784,6 +784,79 @@ final class MCPServerHostTests: XCTestCase {
         )
     }
 
+    func testCircuitBreakerOpenReturnedAsStructuredMCPError() async throws {
+        let (dir, socketPath, service) = try makeIsolatedWorkspace()
+        let vault = try await Vault.live(
+            appSupportDirectory: dir,
+            keychainService: service,
+            biometricEnabled: false
+        )
+        let breaker = try RotationCircuitBreakerPolicy(maxRotations: 1, windowSeconds: 60)
+        let pool = try await vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("breaker-mcp"),
+                displayName: "Breaker MCP",
+                accessPolicy: .autoApprove,
+                circuitBreaker: breaker
+            )
+        )
+        let k1 = try await vault.addKey(poolID: pool.id, label: "K1", secret: try SecretMaterial("sk-cbmcp-1-aaaa11112222"))
+        let k2 = try await vault.addKey(poolID: pool.id, label: "K2", secret: try SecretMaterial("sk-cbmcp-2-bbbb33334444"))
+        let k3 = try await vault.addKey(poolID: pool.id, label: "K3", secret: try SecretMaterial("sk-cbmcp-3-cccc55556666"))
+
+        let host = MCPServerHost(vault: vault, socketPath: socketPath)
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let client = try UnixMCPTestClient(socketPath: socketPath.rawValue)
+        defer { client.close() }
+
+        let first = try client.callTool(
+            id: 1,
+            name: "report_quota_exhausted",
+            arguments: [
+                "pool": .string("breaker-mcp"),
+                "key_id": .string(k1.id.rawValue.uuidString),
+            ]
+        )
+        XCTAssertFalse(first.isError)
+        XCTAssertEqual(first.payload["outcome"], .string("rotated"))
+        XCTAssertEqual(first.payload["key_id"], .string(k2.id.rawValue.uuidString))
+
+        let tripped = try client.callTool(
+            id: 2,
+            name: "report_quota_exhausted",
+            arguments: [
+                "pool": .string("breaker-mcp"),
+                "key_id": .string(k2.id.rawValue.uuidString),
+            ]
+        )
+        XCTAssertTrue(tripped.isError)
+        XCTAssertEqual(tripped.payload["code"], .string("circuit_breaker_open"))
+        XCTAssertEqual(tripped.payload["pool"], .string("breaker-mcp"))
+        XCTAssertEqual(tripped.payload["window_limit"], .int(1))
+        XCTAssertEqual(tripped.payload["message"], .string("Rotation circuit breaker is open for pool"))
+        let retryAfter = try XCTUnwrap(tripped.payload["retry_after_seconds"]?.intValue)
+        XCTAssertGreaterThanOrEqual(retryAfter, 1)
+        XCTAssertLessThanOrEqual(retryAfter, 60)
+
+        _ = try await vault.resetCircuitBreaker(poolID: pool.id)
+
+        let afterReset = try client.callTool(
+            id: 3,
+            name: "report_quota_exhausted",
+            arguments: [
+                "pool": .string("breaker-mcp"),
+                "key_id": .string(k2.id.rawValue.uuidString),
+            ]
+        )
+        XCTAssertFalse(afterReset.isError)
+        XCTAssertEqual(afterReset.payload["outcome"], .string("rotated"))
+        XCTAssertEqual(afterReset.payload["key_id"], .string(k3.id.rawValue.uuidString))
+
+        await host.stop()
+    }
+
     private static func bindRawUnixSocket(fd: Int32, path: String) throws {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)

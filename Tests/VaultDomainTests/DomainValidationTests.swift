@@ -281,4 +281,57 @@ final class DomainValidationTests: XCTestCase {
         let decodedEvent = try decoder.decode(AuditEvent.self, from: encoder.encode(event))
         XCTAssertEqual(decodedEvent, event)
     }
+
+    func testRotationCircuitBreakerPolicyBoundsAndLegacySecretPoolDecoding() throws {
+        XCTAssertEqual(RotationCircuitBreakerPolicy.default.maxRotations, 10)
+        XCTAssertEqual(RotationCircuitBreakerPolicy.default.windowSeconds, 60)
+
+        let minPolicy = try RotationCircuitBreakerPolicy(maxRotations: 1, windowSeconds: 10)
+        XCTAssertEqual(minPolicy.maxRotations, 1)
+        XCTAssertEqual(minPolicy.windowSeconds, 10)
+
+        let maxPolicy = try RotationCircuitBreakerPolicy(maxRotations: 1_000, windowSeconds: 86_400)
+        XCTAssertEqual(maxPolicy.maxRotations, 1_000)
+        XCTAssertEqual(maxPolicy.windowSeconds, 86_400)
+
+        for invalid in [(0, 60), (-1, 60), (1_001, 60), (10, 9), (10, 0), (10, 86_401)] {
+            XCTAssertThrowsError(
+                try RotationCircuitBreakerPolicy(maxRotations: invalid.0, windowSeconds: invalid.1)
+            ) { error in
+                if case .invalidCircuitBreakerPolicy = error as? ValidationError {
+                } else {
+                    XCTFail("Expected invalidCircuitBreakerPolicy for \(invalid), got \(error)")
+                }
+            }
+        }
+
+        let badJSON = Data(#"{"maxRotations":0,"windowSeconds":60}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(RotationCircuitBreakerPolicy.self, from: badJSON))
+
+        let badWindowJSON = Data(#"{"maxRotations":5,"windowSeconds":5}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(RotationCircuitBreakerPolicy.self, from: badWindowJSON))
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let (_, pool) = try PoolStateMachine.createPool(
+            in: [],
+            input: CreatePoolInput(
+                slug: try PoolSlug("legacy-v1"),
+                displayName: "Legacy V1",
+                accessPolicy: .autoApprove
+            ),
+            at: now
+        )
+        let encoded = try JSONEncoder().encode(pool)
+        var rawObject = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+        rawObject.removeValue(forKey: "circuitBreaker")
+        rawObject.removeValue(forKey: "recentRotationTimestamps")
+        let legacyJSON = try JSONSerialization.data(withJSONObject: rawObject)
+
+        let decodedLegacy = try JSONDecoder().decode(SecretPool.self, from: legacyJSON)
+        XCTAssertNil(decodedLegacy.circuitBreaker)
+        XCTAssertEqual(decodedLegacy.recentRotationTimestamps, [])
+        XCTAssertEqual(decodedLegacy.slug, pool.slug)
+    }
 }

@@ -314,6 +314,12 @@ internal final class TestDriverServer: @unchecked Sendable {
         case "cleanup_orphans":
             return await handleCleanupOrphans(payload)
 
+        case "export_backup":
+            return await handleExportBackup(payload)
+
+        case "import_backup":
+            return await handleImportBackup(payload)
+
         default:
             return ["ok": false, "error": "Unknown command '\(command)'"]
         }
@@ -407,12 +413,39 @@ internal final class TestDriverServer: @unchecked Sendable {
                 return entry
             }
 
+            let breakerStatus = appModel.circuitBreakerStatus(for: pool)
+            let breakerPayload: [String: Any]
+            switch breakerStatus {
+            case .disabled:
+                breakerPayload = [
+                    "enabled": false,
+                    "status": "disabled",
+                ]
+            case .closed(let recentCount, let limit, let windowSeconds):
+                breakerPayload = [
+                    "enabled": true,
+                    "status": "closed",
+                    "recent_count": recentCount,
+                    "max_rotations": limit,
+                    "window_seconds": windowSeconds,
+                ]
+            case .open(let retryAfterSeconds, let limit, let windowSeconds):
+                breakerPayload = [
+                    "enabled": true,
+                    "status": "open",
+                    "retry_after_seconds": retryAfterSeconds,
+                    "max_rotations": limit,
+                    "window_seconds": windowSeconds,
+                ]
+            }
+
             return [
                 "id": pool.id.rawValue.uuidString,
                 "slug": pool.slug.rawValue,
                 "display_name": pool.displayName,
                 "access_policy": Self.policyTag(pool.accessPolicy),
                 "cooldown_base_seconds": pool.cooldownPolicy.baseSeconds,
+                "circuit_breaker": breakerPayload,
                 "epoch": pool.epoch.rawValue,
                 "readiness": readinessName,
                 "active_key_id": activeKeyID ?? NSNull(),
@@ -637,11 +670,21 @@ internal final class TestDriverServer: @unchecked Sendable {
             let slug: PoolSlug
             let policy: MCPAccessPolicy
             let cooldownPolicy: CooldownPolicy
+            let circuitBreaker: RotationCircuitBreakerPolicy?
             do {
                 slug = try PoolSlug(slugRaw)
                 policy = try Self.parsePolicy(policyRaw, sessionSeconds: sessionSeconds)
                 let duration = try CooldownDuration(seconds: cooldownSeconds)
                 cooldownPolicy = CooldownPolicy(baseCooldown: duration)
+                if let maxRotations = payload["circuit_breaker_max_rotations"] as? Int {
+                    let windowSeconds = (payload["circuit_breaker_window_seconds"] as? Int) ?? 60
+                    circuitBreaker = try RotationCircuitBreakerPolicy(
+                        maxRotations: maxRotations,
+                        windowSeconds: windowSeconds
+                    )
+                } else {
+                    circuitBreaker = nil
+                }
             } catch let error as ValidationError {
                 return ["ok": false, "error": VaultAppModel.formatValidationError(error)]
             } catch {
@@ -656,7 +699,8 @@ internal final class TestDriverServer: @unchecked Sendable {
                         displayName: displayName,
                         note: note,
                         accessPolicy: policy,
-                        cooldownPolicy: cooldownPolicy
+                        cooldownPolicy: cooldownPolicy,
+                        circuitBreaker: circuitBreaker
                     )
                 )
             }
@@ -750,6 +794,7 @@ internal final class TestDriverServer: @unchecked Sendable {
                         note: latest.note,
                         accessPolicy: latest.accessPolicy,
                         cooldownPolicy: latest.cooldownPolicy,
+                        circuitBreaker: latest.circuitBreaker,
                         envSyncTargets: updatedTargets
                     )
                 )
@@ -845,6 +890,15 @@ internal final class TestDriverServer: @unchecked Sendable {
                 _ = try await vault.resetCooldown(poolID: pool.id, keyID: keyID)
             }
             return ok ? ["ok": true] : ["ok": false, "error": appModel.bannerError ?? "Reset cooldown failed"]
+
+        case "reset_circuit_breaker":
+            guard let pool = resolvePool(from: payload, slugKey: "pool_slug") else {
+                return ["ok": false, "error": "Pool not found"]
+            }
+            let ok = await appModel.run { vault in
+                _ = try await vault.resetCircuitBreaker(poolID: pool.id)
+            }
+            return ok ? ["ok": true] : ["ok": false, "error": appModel.bannerError ?? "Reset circuit breaker failed"]
 
         case "retry_env_sync":
             guard let pool = resolvePool(from: payload, slugKey: "pool_slug") else {
@@ -958,6 +1012,20 @@ internal final class TestDriverServer: @unchecked Sendable {
 
     @MainActor
     private func handleRevokeSessions(_ payload: [String: Any]) async -> [String: Any] {
+        if let rawSessionID = payload["session_id"], !(rawSessionID is NSNull) {
+            guard let sessionIDString = rawSessionID as? String,
+                  let uuid = UUID(uuidString: sessionIDString)
+            else {
+                return ["ok": false, "error": "Invalid 'session_id' UUID"]
+            }
+            let removed = await appModel.revokeApprovalSession(id: ApprovalSessionID(uuid))
+            return [
+                "ok": true,
+                "removed": removed,
+                "active_session_count": appModel.activeSessions.count,
+            ]
+        }
+
         let targetPoolID: PoolID?
         if let slugRaw = payload["pool_slug"] as? String, !slugRaw.isEmpty {
             guard let slug = try? PoolSlug(slugRaw),
@@ -1001,6 +1069,81 @@ internal final class TestDriverServer: @unchecked Sendable {
             "ok": true,
             "deleted_count": idsToDelete.count,
             "remaining_orphan_count": appModel.reconciliationReport.orphanedKeyIDs.count,
+        ]
+    }
+
+    @MainActor
+    private func handleExportBackup(_ payload: [String: Any]) async -> [String: Any] {
+        guard let pathRaw = payload["path"] as? String, !pathRaw.isEmpty else {
+            return ["ok": false, "error": "Missing 'path' for export_backup"]
+        }
+        guard let passphraseRaw = payload["passphrase"] as? String else {
+            return ["ok": false, "error": "Missing 'passphrase' for export_backup"]
+        }
+
+        let filePath: AbsoluteFilePath
+        let passphrase: SecretMaterial
+        do {
+            filePath = try AbsoluteFilePath(pathRaw)
+            passphrase = try SecretMaterial(passphraseRaw)
+        } catch {
+            return ["ok": false, "error": VaultAppModel.formatValidationError(error)]
+        }
+
+        if let error = await appModel.runReturningError({ vault in
+            try await vault.exportEncryptedBackupToFile(at: filePath, passphrase: passphrase)
+        }) {
+            return ["ok": false, "error": error]
+        }
+
+        return [
+            "ok": true,
+            "path": filePath.rawValue,
+        ]
+    }
+
+    @MainActor
+    private func handleImportBackup(_ payload: [String: Any]) async -> [String: Any] {
+        guard let pathRaw = payload["path"] as? String, !pathRaw.isEmpty else {
+            return ["ok": false, "error": "Missing 'path' for import_backup"]
+        }
+        guard let passphraseRaw = payload["passphrase"] as? String else {
+            return ["ok": false, "error": "Missing 'passphrase' for import_backup"]
+        }
+        let modeRaw = (payload["mode"] as? String) ?? BackupRestoreMode.merge.rawValue
+        guard let mode = BackupRestoreMode(rawValue: modeRaw) else {
+            return ["ok": false, "error": "Invalid backup restore mode '\(modeRaw)'"]
+        }
+
+        let filePath: AbsoluteFilePath
+        let passphrase: SecretMaterial
+        do {
+            filePath = try AbsoluteFilePath(pathRaw)
+            passphrase = try SecretMaterial(passphraseRaw)
+        } catch {
+            return ["ok": false, "error": VaultAppModel.formatValidationError(error)]
+        }
+
+        var report: BackupImportReport?
+        if let error = await appModel.runReturningError({ vault in
+            report = try await vault.importEncryptedBackupFromFile(
+                at: filePath,
+                passphrase: passphrase,
+                mode: mode
+            )
+        }) {
+            return ["ok": false, "error": error]
+        }
+
+        guard let report else {
+            return ["ok": false, "error": "Backup import did not return a report"]
+        }
+        return [
+            "ok": true,
+            "imported_pool_count": report.importedPoolCount,
+            "imported_key_count": report.importedKeyCount,
+            "skipped_pool_slugs": report.skippedPoolSlugs.map(\.rawValue),
+            "skipped_missing_secrets_count": report.skippedMissingSecretsCount,
         ]
     }
 

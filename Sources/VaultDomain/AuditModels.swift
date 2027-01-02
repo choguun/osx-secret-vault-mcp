@@ -17,12 +17,15 @@ public enum AuditAction: String, Equatable, Hashable, Sendable, Codable, CaseIte
     case quotaReportDeduplicated = "quota_report_deduplicated"
     case quotaReportStaleEpoch = "quota_report_stale_epoch"
     case quotaPoolExhausted = "quota_pool_exhausted"
+    case quotaCircuitBreakerTripped = "quota_circuit_breaker_tripped"
     case approvalGranted = "approval_granted"
     case approvalDenied = "approval_denied"
     case approvalSessionsRevoked = "approval_sessions_revoked"
     case envSynced = "env_synced"
     case envSyncFailed = "env_sync_failed"
     case startupReconciled = "startup_reconciled"
+    case backupExported = "backup_exported"
+    case backupImported = "backup_imported"
 }
 
 public enum AuditOutcome: String, Equatable, Hashable, Sendable, Codable, CaseIterable {

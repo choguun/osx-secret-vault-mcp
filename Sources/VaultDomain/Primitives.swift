@@ -371,3 +371,59 @@ public struct SessionDuration: Hashable, Comparable, Sendable, Codable {
         try container.encode(seconds)
     }
 }
+
+public struct RotationCircuitBreakerPolicy: Equatable, Hashable, Sendable, Codable {
+    public static let minMaxRotations = 1
+    public static let maxMaxRotations = 1_000
+    public static let minWindowSeconds = 10
+    public static let maxWindowSeconds = 86_400
+
+    public let maxRotations: Int
+    public let windowSeconds: Int
+
+    public init(maxRotations: Int, windowSeconds: Int) throws(ValidationError) {
+        guard (Self.minMaxRotations...Self.maxMaxRotations).contains(maxRotations) else {
+            throw .invalidCircuitBreakerPolicy(
+                "maxRotations must be between \(Self.minMaxRotations) and \(Self.maxMaxRotations)"
+            )
+        }
+        guard (Self.minWindowSeconds...Self.maxWindowSeconds).contains(windowSeconds) else {
+            throw .invalidCircuitBreakerPolicy(
+                "windowSeconds must be between \(Self.minWindowSeconds) and \(Self.maxWindowSeconds)"
+            )
+        }
+        self.maxRotations = maxRotations
+        self.windowSeconds = windowSeconds
+    }
+
+    private init(uncheckedMaxRotations: Int, windowSeconds: Int) {
+        self.maxRotations = uncheckedMaxRotations
+        self.windowSeconds = windowSeconds
+    }
+
+    public static let `default` = RotationCircuitBreakerPolicy(
+        uncheckedMaxRotations: 10,
+        windowSeconds: 60
+    )
+
+    private enum CodingKeys: String, CodingKey {
+        case maxRotations
+        case windowSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let maxRotations = try container.decode(Int.self, forKey: .maxRotations)
+        let windowSeconds = try container.decode(Int.self, forKey: .windowSeconds)
+        do {
+            try self.init(maxRotations: maxRotations, windowSeconds: windowSeconds)
+        } catch {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Invalid RotationCircuitBreakerPolicy: \(error)"
+                )
+            )
+        }
+    }
+}

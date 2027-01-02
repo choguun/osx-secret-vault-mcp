@@ -195,12 +195,19 @@ internal protocol ApprovalGate: Sendable {
     func authorize(_ request: AccessApprovalRequest) async -> ApprovalDecision
     func activeSessions() async -> [ActiveApprovalSession]
     func revokeSessions(for poolID: PoolID?) async
+    func revokeSession(id: ApprovalSessionID) async -> Bool
 }
 
 internal actor LocalAuthApprovalGate: ApprovalGate {
     private struct SessionKey: Hashable, Sendable {
         let poolID: PoolID
         let grantKey: PeerGrantKey
+    }
+
+    private struct RevocationGeneration: Equatable, Sendable {
+        let global: UInt64
+        let pool: UInt64
+        let sessionKey: UInt64
     }
 
     private struct CoalesceKey: Hashable, Sendable {
@@ -219,9 +226,10 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
     private final class PromptController: @unchecked Sendable {
         let id: UUID
         let poolID: PoolID
+        let sessionKey: SessionKey
         let policy: MCPAccessPolicy
         let coalesceKey: CoalesceKey?
-        let generation: (global: UInt64, pool: UInt64)
+        let generation: RevocationGeneration
 
         private let lock = NSLock()
         private let onEvent: @Sendable (ApprovalPromptEvent) -> Void
@@ -234,13 +242,15 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         init(
             id: UUID,
             poolID: PoolID,
+            sessionKey: SessionKey,
             policy: MCPAccessPolicy,
             coalesceKey: CoalesceKey?,
-            generation: (global: UInt64, pool: UInt64),
+            generation: RevocationGeneration,
             onEvent: @escaping @Sendable (ApprovalPromptEvent) -> Void
         ) {
             self.id = id
             self.poolID = poolID
+            self.sessionKey = sessionKey
             self.policy = policy
             self.coalesceKey = coalesceKey
             self.generation = generation
@@ -426,6 +436,7 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
     private var coalescedSessionPrompts: [CoalesceKey: UUID] = [:]
     private var globalRevocationGeneration: UInt64 = 0
     private var poolRevocationGenerations: [PoolID: UInt64] = [:]
+    private var sessionKeyRevocationGenerations: [SessionKey: UInt64] = [:]
 
     internal init(
         clock: any VaultClock,
@@ -480,7 +491,7 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
                 coalesceKey = nil
             }
 
-            let generationSnapshot = currentGenerations(for: request.poolID)
+            let generationSnapshot = currentGenerations(for: sessionKey)
             if let coalesceKey,
                let inFlightID = coalescedSessionPrompts[coalesceKey],
                let inFlight = activePrompts[inFlightID],
@@ -531,6 +542,7 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             let controller = PromptController(
                 id: promptID,
                 poolID: request.poolID,
+                sessionKey: sessionKey,
                 policy: request.policy,
                 coalesceKey: coalesceKey,
                 generation: generationSnapshot,
@@ -601,11 +613,38 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         onEvent(.sessionsChanged(sortedSessions()))
     }
 
+    func revokeSession(id: ApprovalSessionID) async -> Bool {
+        pruneExpiredSessions(at: clock.now())
+        guard let matched = sessions.first(where: { $0.value.id == id }) else {
+            return false
+        }
+
+        let removedKey = matched.key
+        sessions.removeValue(forKey: removedKey)
+        sessionKeyRevocationGenerations[removedKey, default: 0] &+= 1
+
+        let supersededControllers = activePrompts.values
+            .filter { $0.controller.sessionKey == removedKey }
+            .map(\.controller)
+
+        for controller in supersededControllers {
+            activePrompts.removeValue(forKey: controller.id)
+            if let coalesceKey = controller.coalesceKey,
+               coalescedSessionPrompts[coalesceKey] == controller.id {
+                coalescedSessionPrompts.removeValue(forKey: coalesceKey)
+            }
+            controller.cancelSuperseded()
+        }
+
+        onEvent(.sessionsChanged(sortedSessions()))
+        return true
+    }
+
     private func finalizePrompt(
         sessionKey: SessionKey,
         coalesceKey: CoalesceKey?,
         promptID: UUID,
-        generationBefore: (global: UInt64, pool: UInt64),
+        generationBefore: RevocationGeneration,
         request: AccessApprovalRequest,
         outcome: PromptOutcome
     ) -> ApprovalDecision {
@@ -618,10 +657,8 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         case .denied(let reason):
             return .denied(reason)
         case .approved(let grantSession):
-            let generationNow = currentGenerations(for: request.poolID)
-            let wasRevoked = generationNow.global != generationBefore.global
-                || generationNow.pool != generationBefore.pool
-            if wasRevoked {
+            let generationNow = currentGenerations(for: sessionKey)
+            if generationNow != generationBefore {
                 return .denied(.userRejected)
             }
 
@@ -645,8 +682,12 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         }
     }
 
-    private func currentGenerations(for poolID: PoolID) -> (global: UInt64, pool: UInt64) {
-        (globalRevocationGeneration, poolRevocationGenerations[poolID, default: 0])
+    private func currentGenerations(for sessionKey: SessionKey) -> RevocationGeneration {
+        RevocationGeneration(
+            global: globalRevocationGeneration,
+            pool: poolRevocationGenerations[sessionKey.poolID, default: 0],
+            sessionKey: sessionKeyRevocationGenerations[sessionKey, default: 0]
+        )
     }
 
     private func pruneExpiredSessions(at now: Date) {

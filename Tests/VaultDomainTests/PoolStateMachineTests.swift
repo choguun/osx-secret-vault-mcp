@@ -1051,4 +1051,139 @@ final class PoolStateMachineTests: XCTestCase {
         XCTAssertEqual(permanentAtMax.updatedPool.slots[0].quotaHitCount, Int.max)
         XCTAssertEqual(permanentAtMax.updatedPool.slots[0].consecutiveStrikes, Int.max)
     }
+
+    func testRotationCircuitBreakerTripsRecoversAndIgnoresDuplicatesStaleAndManualRotate() throws {
+        let breaker = try RotationCircuitBreakerPolicy(maxRotations: 2, windowSeconds: 60)
+        let (_, created) = try PoolStateMachine.createPool(
+            in: [],
+            input: CreatePoolInput(
+                slug: try PoolSlug("breaker-pool"),
+                displayName: "Breaker Pool",
+                accessPolicy: .autoApprove,
+                circuitBreaker: breaker
+            ),
+            at: baseTime
+        )
+        var pool = created
+        var keys: [KeyID] = []
+        for idx in 1...4 {
+            let keyID = KeyID()
+            let slot = KeySlot(
+                id: keyID,
+                label: "Key \(idx)",
+                fingerprint: .derive(from: try SecretMaterial("sk-breaker-\(idx)-abcdef123456")),
+                createdAt: baseTime
+            )
+            pool = try PoolStateMachine.addKey(to: pool, slot: slot, at: baseTime).updatedPool
+            keys.append(keyID)
+        }
+
+        XCTAssertEqual(
+            PoolStateMachine.circuitBreakerStatus(of: pool, at: baseTime),
+            .closed(recentCount: 0, limit: 2, windowSeconds: 60)
+        )
+
+        let epoch0 = pool.epoch
+        let rot1 = try PoolStateMachine.reportQuotaExhausted(
+            pool: pool,
+            reportedKeyID: keys[0],
+            observedEpoch: epoch0,
+            reason: .rateLimit429,
+            at: baseTime
+        )
+        XCTAssertEqual(rot1.updatedPool.activeKeyID, keys[1])
+        XCTAssertEqual(
+            PoolStateMachine.circuitBreakerStatus(of: rot1.updatedPool, at: baseTime.addingTimeInterval(1)),
+            .closed(recentCount: 1, limit: 2, windowSeconds: 60)
+        )
+
+        var afterDup = rot1.updatedPool
+        for offset in 1...5 {
+            let dup = try PoolStateMachine.reportQuotaExhausted(
+                pool: afterDup,
+                reportedKeyID: keys[0],
+                observedEpoch: epoch0,
+                reason: .rateLimit429,
+                at: baseTime.addingTimeInterval(TimeInterval(offset))
+            )
+            guard case .alreadyRotated = dup.kind else {
+                return XCTFail("Expected alreadyRotated, got \(dup.kind)")
+            }
+            afterDup = dup.updatedPool
+        }
+        XCTAssertEqual(afterDup.recentRotationTimestamps.count, 1)
+
+        let stale = try PoolStateMachine.reportQuotaExhausted(
+            pool: afterDup,
+            reportedKeyID: keys[1],
+            observedEpoch: epoch0,
+            reason: .rateLimit429,
+            at: baseTime.addingTimeInterval(6)
+        )
+        guard case .staleEpoch = stale.kind else {
+            return XCTFail("Expected staleEpoch, got \(stale.kind)")
+        }
+        XCTAssertEqual(stale.updatedPool.recentRotationTimestamps.count, 1)
+
+        let rot2Time = baseTime.addingTimeInterval(10)
+        let rot2 = try PoolStateMachine.reportQuotaExhausted(
+            pool: stale.updatedPool,
+            reportedKeyID: keys[1],
+            observedEpoch: stale.updatedPool.epoch,
+            reason: .rateLimit429,
+            at: rot2Time
+        )
+        XCTAssertEqual(rot2.updatedPool.activeKeyID, keys[2])
+        XCTAssertEqual(
+            PoolStateMachine.circuitBreakerStatus(of: rot2.updatedPool, at: baseTime.addingTimeInterval(15)),
+            .open(retryAfterSeconds: 45, limit: 2, windowSeconds: 60)
+        )
+
+        let tripTime = baseTime.addingTimeInterval(20)
+        XCTAssertThrowsError(
+            try PoolStateMachine.reportQuotaExhausted(
+                pool: rot2.updatedPool,
+                reportedKeyID: keys[2],
+                observedEpoch: rot2.updatedPool.epoch,
+                reason: .rateLimit429,
+                at: tripTime
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? VaultError,
+                .rotationCircuitBreakerOpen(pool: pool.slug, retryAfterSeconds: 40, windowLimit: 2)
+            )
+        }
+        XCTAssertEqual(rot2.updatedPool.activeKeyID, keys[2])
+        XCTAssertEqual(rot2.updatedPool.slots[2].availability, .healthy)
+
+        let manualWhileOpen = try PoolStateMachine.manualRotate(
+            in: rot2.updatedPool,
+            targetKeyID: keys[3],
+            at: baseTime.addingTimeInterval(25)
+        )
+        XCTAssertEqual(manualWhileOpen.newActive.id, keys[3])
+        XCTAssertEqual(manualWhileOpen.updatedPool.recentRotationTimestamps.count, 2)
+
+        let afterWindow = baseTime.addingTimeInterval(60)
+        XCTAssertEqual(
+            PoolStateMachine.circuitBreakerStatus(of: rot2.updatedPool, at: afterWindow),
+            .closed(recentCount: 1, limit: 2, windowSeconds: 60)
+        )
+        let rot3 = try PoolStateMachine.reportQuotaExhausted(
+            pool: rot2.updatedPool,
+            reportedKeyID: keys[2],
+            observedEpoch: rot2.updatedPool.epoch,
+            reason: .rateLimit429,
+            at: afterWindow
+        )
+        XCTAssertEqual(rot3.updatedPool.activeKeyID, keys[3])
+
+        let reset = PoolStateMachine.resetCircuitBreaker(in: rot3.updatedPool, at: afterWindow.addingTimeInterval(1))
+        XCTAssertEqual(reset.recentRotationTimestamps, [])
+        XCTAssertEqual(
+            PoolStateMachine.circuitBreakerStatus(of: reset, at: afterWindow.addingTimeInterval(1)),
+            .closed(recentCount: 0, limit: 2, windowSeconds: 60)
+        )
+    }
 }

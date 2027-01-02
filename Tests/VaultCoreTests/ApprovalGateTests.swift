@@ -815,4 +815,183 @@ final class ApprovalGateTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(slowAuth.cancelledCount, 2)
     }
+
+    func testRevokeSingleSessionByIDLeavesOtherPIDOnSamePoolAndCancelsOnlyMatchingPrompts() async throws {
+        final class SessionEventLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var snapshots: [[ActiveApprovalSession]] = []
+            private var startedByPID: [Int32: UUID] = [:]
+            private var finishedIDs: Set<UUID> = []
+
+            func record(_ event: ApprovalPromptEvent) {
+                lock.lock()
+                switch event {
+                case .sessionsChanged(let sessions):
+                    snapshots.append(sessions)
+                case .promptStarted(let notice):
+                    startedByPID[notice.peer.pid] = notice.id
+                case .promptFinished(let id):
+                    finishedIDs.insert(id)
+                }
+                lock.unlock()
+            }
+
+            func lastSnapshot() -> [ActiveApprovalSession]? {
+                lock.lock()
+                defer { lock.unlock() }
+                return snapshots.last
+            }
+
+            func changeCount() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return snapshots.count
+            }
+
+            func startedPromptID(for pid: Int32) -> UUID? {
+                lock.lock()
+                defer { lock.unlock() }
+                return startedByPID[pid]
+            }
+
+            func isFinished(_ id: UUID) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return finishedIDs.contains(id)
+            }
+        }
+
+        let eventLog = SessionEventLog()
+        let auth = CountingBiometricAuthenticator()
+        let clock = TestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let gate = LocalAuthApprovalGate(
+            clock: clock,
+            biometricEnabled: true,
+            authenticator: auth,
+            confirmHandler: { _ in .approveForSession },
+            onEvent: { event in
+                eventLog.record(event)
+            }
+        )
+
+        let poolX = PoolID()
+        let peerA = makePeer(pid: 101, path: "/usr/local/bin/claude")
+        let peerB = makePeer(pid: 202, path: "/usr/local/bin/claude")
+        let policy = MCPAccessPolicy.requireApprovalPerSession(duration: .fifteenMinutes)
+
+        let reqA = try makeRequest(poolID: poolX, slug: "pool-x", policy: policy, peer: peerA)
+        let reqB = try makeRequest(poolID: poolX, slug: "pool-x", policy: policy, peer: peerB)
+
+        guard case .approvedByUser(let sessionA?) = await gate.authorize(reqA),
+              case .approvedByUser(let sessionB?) = await gate.authorize(reqB)
+        else {
+            XCTFail("Expected both PIDs to receive session grants")
+            return
+        }
+        XCTAssertEqual(auth.callCount, 2)
+
+        let changesBefore = eventLog.changeCount()
+        let unknownRemoved = await gate.revokeSession(id: ApprovalSessionID())
+        XCTAssertFalse(unknownRemoved)
+        XCTAssertEqual(eventLog.changeCount(), changesBefore)
+
+        let removedA = await gate.revokeSession(id: sessionA.id)
+        XCTAssertTrue(removedA)
+        XCTAssertEqual(eventLog.changeCount(), changesBefore + 1)
+        XCTAssertEqual(eventLog.lastSnapshot()?.map(\.id), [sessionB.id])
+
+        let remaining = await gate.activeSessions()
+        XCTAssertEqual(remaining.map(\.id), [sessionB.id])
+
+        let decisionB = await gate.authorize(reqB)
+        guard case .approvedByCachedSession(let cachedID, _) = decisionB else {
+            XCTFail("Expected PID 202 session to remain cached, got \(decisionB)")
+            return
+        }
+        XCTAssertEqual(cachedID, sessionB.id)
+        XCTAssertEqual(auth.callCount, 2)
+
+        let decisionA = await gate.authorize(reqA)
+        guard case .approvedByUser(let renewedA?) = decisionA else {
+            XCTFail("Expected PID 101 to re-authenticate after revocation, got \(decisionA)")
+            return
+        }
+        XCTAssertNotEqual(renewedA.id, sessionA.id)
+        XCTAssertEqual(auth.callCount, 3)
+
+        actor ToggleDelayAuth: BiometricAuthenticator {
+            private var delayNext = false
+
+            func setDelayNext(_ value: Bool) {
+                delayNext = value
+            }
+
+            func evaluate(reason: String) async -> BiometricAuthResult {
+                if !delayNext {
+                    return .authenticated
+                }
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                    return .authenticated
+                } catch {
+                    return .denied(.userRejected)
+                }
+            }
+        }
+        let toggleAuth = ToggleDelayAuth()
+        let finishedTracker = SessionEventLog()
+        let mixedClock = TestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let cancelGate = LocalAuthApprovalGate(
+            clock: mixedClock,
+            promptTimeout: .seconds(5),
+            biometricEnabled: true,
+            authenticator: toggleAuth,
+            onEvent: { event in
+                finishedTracker.record(event)
+            }
+        )
+
+        guard case .approvedByUser(let grantA?) = await cancelGate.authorize(reqA),
+              case .approvedByUser(let grantB?) = await cancelGate.authorize(reqB)
+        else {
+            XCTFail("Expected both initial grants")
+            return
+        }
+
+        await toggleAuth.setDelayNext(true)
+        let eachTimeA = try makeRequest(
+            poolID: poolX,
+            slug: "pool-x",
+            policy: .requireApprovalEachTime,
+            peer: peerA
+        )
+        let eachTimeB = try makeRequest(
+            poolID: poolX,
+            slug: "pool-x",
+            policy: .requireApprovalEachTime,
+            peer: peerB
+        )
+        let inFlightA = Task { await cancelGate.authorize(eachTimeA) }
+        let inFlightB = Task { await cancelGate.authorize(eachTimeB) }
+        try await Task.sleep(for: .milliseconds(40))
+        let promptIDA = try XCTUnwrap(finishedTracker.startedPromptID(for: 101))
+        let promptIDB = try XCTUnwrap(finishedTracker.startedPromptID(for: 202))
+
+        let revokedGrantA = await cancelGate.revokeSession(id: grantA.id)
+        XCTAssertTrue(revokedGrantA)
+
+        let resA = await inFlightA.value
+        XCTAssertEqual(resA, .denied(.userRejected))
+        XCTAssertTrue(finishedTracker.isFinished(promptIDA))
+        XCTAssertFalse(finishedTracker.isFinished(promptIDB))
+
+        let stillActive = await cancelGate.activeSessions()
+        XCTAssertEqual(stillActive.map(\.id), [grantB.id])
+        XCTAssertEqual(finishedTracker.lastSnapshot()?.map(\.id), [grantB.id])
+
+        await cancelGate.revokeSessions(for: nil)
+        let resB = await inFlightB.value
+        XCTAssertEqual(resB, .denied(.userRejected))
+        XCTAssertTrue(finishedTracker.isFinished(promptIDB))
+    }
 }

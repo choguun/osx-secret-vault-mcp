@@ -104,12 +104,93 @@ public struct PoolEditorSheet: View {
         }
     }
 
+    private enum CircuitBreakerPreset: CaseIterable, Hashable {
+        case fivePerMinute
+        case tenPerMinute
+        case thirtyPerMinute
+
+        var maxRotations: Int {
+            switch self {
+            case .fivePerMinute: return 5
+            case .tenPerMinute: return 10
+            case .thirtyPerMinute: return 30
+            }
+        }
+
+        var windowSeconds: Int { 60 }
+
+        var policy: RotationCircuitBreakerPolicy {
+            do {
+                return try RotationCircuitBreakerPolicy(
+                    maxRotations: maxRotations,
+                    windowSeconds: windowSeconds
+                )
+            } catch {
+                return .default
+            }
+        }
+
+        var label: String {
+            "\(maxRotations) / 1m"
+        }
+
+        init?(policy: RotationCircuitBreakerPolicy) {
+            guard policy.windowSeconds == 60 else { return nil }
+            switch policy.maxRotations {
+            case 5: self = .fivePerMinute
+            case 10: self = .tenPerMinute
+            case 30: self = .thirtyPerMinute
+            default: return nil
+            }
+        }
+    }
+
+    private enum CircuitBreakerOption: Hashable, Identifiable {
+        case off
+        case preset(CircuitBreakerPreset)
+        case custom(RotationCircuitBreakerPolicy)
+
+        var id: String {
+            switch self {
+            case .off:
+                return "off"
+            case .preset(let preset):
+                return "preset:\(preset.maxRotations):\(preset.windowSeconds)"
+            case .custom(let policy):
+                return "custom:\(policy.maxRotations):\(policy.windowSeconds)"
+            }
+        }
+
+        var policy: RotationCircuitBreakerPolicy? {
+            switch self {
+            case .off:
+                return nil
+            case .preset(let preset):
+                return preset.policy
+            case .custom(let policy):
+                return policy
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .off:
+                return "Off"
+            case .preset(let preset):
+                return preset.label
+            case .custom(let policy):
+                return "Custom (\(policy.maxRotations) / \(VaultAppModel.formatDuration(policy.windowSeconds)))"
+            }
+        }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Bindable public var model: VaultAppModel
     public let editingPool: SecretPool?
 
     private let customSessionDuration: SessionDuration?
     private let customCooldownSeconds: Int?
+    private let customCircuitBreaker: RotationCircuitBreakerPolicy?
 
     @State private var displayName: String
     @State private var slugText: String
@@ -118,6 +199,7 @@ public struct PoolEditorSheet: View {
     @State private var policySelection: PolicySelection
     @State private var sessionSelection: SessionOption
     @State private var cooldownSelection: CooldownOption
+    @State private var circuitBreakerSelection: CircuitBreakerOption
     @State private var localError: String?
 
     public init(model: VaultAppModel, editingPool: SecretPool?) {
@@ -176,6 +258,24 @@ public struct PoolEditorSheet: View {
             self.customCooldownSeconds = nil
             _cooldownSelection = State(initialValue: .preset(.oneHour))
         }
+
+        if let editingPool {
+            if let existingBreaker = editingPool.circuitBreaker {
+                if let preset = CircuitBreakerPreset(policy: existingBreaker) {
+                    self.customCircuitBreaker = nil
+                    _circuitBreakerSelection = State(initialValue: .preset(preset))
+                } else {
+                    self.customCircuitBreaker = existingBreaker
+                    _circuitBreakerSelection = State(initialValue: .custom(existingBreaker))
+                }
+            } else {
+                self.customCircuitBreaker = nil
+                _circuitBreakerSelection = State(initialValue: .off)
+            }
+        } else {
+            self.customCircuitBreaker = nil
+            _circuitBreakerSelection = State(initialValue: .preset(.tenPerMinute))
+        }
     }
 
     private var sessionOptions: [SessionOption] {
@@ -190,6 +290,14 @@ public struct PoolEditorSheet: View {
         var options = CooldownPreset.allCases.map(CooldownOption.preset)
         if let customCooldownSeconds {
             options.insert(.custom(customCooldownSeconds), at: 0)
+        }
+        return options
+    }
+
+    private var circuitBreakerOptions: [CircuitBreakerOption] {
+        var options: [CircuitBreakerOption] = [.off] + CircuitBreakerPreset.allCases.map(CircuitBreakerOption.preset)
+        if let customCircuitBreaker {
+            options.insert(.custom(customCircuitBreaker), at: 1)
         }
         return options
     }
@@ -243,6 +351,12 @@ public struct PoolEditorSheet: View {
 
                 Picker("Base Cooldown", selection: $cooldownSelection) {
                     ForEach(cooldownOptions) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+
+                Picker("Rotation Circuit Breaker", selection: $circuitBreakerSelection) {
+                    ForEach(circuitBreakerOptions) { option in
                         Text(option.label).tag(option)
                     }
                 }
@@ -309,6 +423,7 @@ public struct PoolEditorSheet: View {
 
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedBaseSeconds = cooldownSelection.seconds
+        let selectedCircuitBreaker = circuitBreakerSelection.policy
 
         Task {
             if let existing = editingPool {
@@ -328,6 +443,7 @@ public struct PoolEditorSheet: View {
                             note: trimmedNote,
                             accessPolicy: policy,
                             cooldownPolicy: resolvedCooldown,
+                            circuitBreaker: selectedCircuitBreaker,
                             envSyncTargets: latest.envSyncTargets
                         )
                     )
@@ -360,7 +476,8 @@ public struct PoolEditorSheet: View {
                             displayName: trimmedName,
                             note: trimmedNote,
                             accessPolicy: policy,
-                            cooldownPolicy: cooldownPolicy
+                            cooldownPolicy: cooldownPolicy,
+                            circuitBreaker: selectedCircuitBreaker
                         )
                     )
                 }

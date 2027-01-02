@@ -322,6 +322,8 @@ public struct SecretPool: Equatable, Hashable, Sendable, Codable, Identifiable {
     public var note: String
     public var accessPolicy: MCPAccessPolicy
     public var cooldownPolicy: CooldownPolicy
+    public var circuitBreaker: RotationCircuitBreakerPolicy?
+    public var recentRotationTimestamps: [Date]
     public var envSyncTargets: [EnvSyncTarget]
     public var slots: [KeySlot]
     public var activeKeyID: KeyID?
@@ -336,6 +338,8 @@ public struct SecretPool: Equatable, Hashable, Sendable, Codable, Identifiable {
         note: String = "",
         accessPolicy: MCPAccessPolicy,
         cooldownPolicy: CooldownPolicy = .default,
+        circuitBreaker: RotationCircuitBreakerPolicy? = nil,
+        recentRotationTimestamps: [Date] = [],
         envSyncTargets: [EnvSyncTarget] = [],
         slots: [KeySlot] = [],
         activeKeyID: KeyID? = nil,
@@ -349,6 +353,8 @@ public struct SecretPool: Equatable, Hashable, Sendable, Codable, Identifiable {
         self.note = note
         self.accessPolicy = accessPolicy
         self.cooldownPolicy = cooldownPolicy
+        self.circuitBreaker = circuitBreaker
+        self.recentRotationTimestamps = recentRotationTimestamps
         self.envSyncTargets = envSyncTargets
         self.slots = slots
         self.activeKeyID = activeKeyID
@@ -356,6 +362,53 @@ public struct SecretPool: Equatable, Hashable, Sendable, Codable, Identifiable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case slug
+        case displayName
+        case note
+        case accessPolicy
+        case cooldownPolicy
+        case circuitBreaker
+        case recentRotationTimestamps
+        case envSyncTargets
+        case slots
+        case activeKeyID
+        case epoch
+        case createdAt
+        case updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(PoolID.self, forKey: .id)
+        self.slug = try container.decode(PoolSlug.self, forKey: .slug)
+        self.displayName = try container.decode(String.self, forKey: .displayName)
+        self.note = try container.decode(String.self, forKey: .note)
+        self.accessPolicy = try container.decode(MCPAccessPolicy.self, forKey: .accessPolicy)
+        self.cooldownPolicy = try container.decode(CooldownPolicy.self, forKey: .cooldownPolicy)
+        self.circuitBreaker = try container.decodeIfPresent(
+            RotationCircuitBreakerPolicy.self,
+            forKey: .circuitBreaker
+        )
+        self.recentRotationTimestamps = try container.decodeIfPresent(
+            [Date].self,
+            forKey: .recentRotationTimestamps
+        ) ?? []
+        self.envSyncTargets = try container.decode([EnvSyncTarget].self, forKey: .envSyncTargets)
+        self.slots = try container.decode([KeySlot].self, forKey: .slots)
+        self.activeKeyID = try container.decodeIfPresent(KeyID.self, forKey: .activeKeyID)
+        self.epoch = try container.decode(RotationEpoch.self, forKey: .epoch)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+    }
+}
+
+public enum CircuitBreakerStatus: Equatable, Hashable, Sendable {
+    case disabled
+    case closed(recentCount: Int, limit: Int, windowSeconds: Int)
+    case open(retryAfterSeconds: Int, limit: Int, windowSeconds: Int)
 }
 
 public enum PoolReadiness: Equatable, Hashable, Sendable {
@@ -468,6 +521,7 @@ public struct CreatePoolInput: Equatable, Sendable {
     public let note: String
     public let accessPolicy: MCPAccessPolicy
     public let cooldownPolicy: CooldownPolicy
+    public let circuitBreaker: RotationCircuitBreakerPolicy?
     public let envSyncTargets: [EnvSyncTarget]
 
     public init(
@@ -476,6 +530,7 @@ public struct CreatePoolInput: Equatable, Sendable {
         note: String = "",
         accessPolicy: MCPAccessPolicy,
         cooldownPolicy: CooldownPolicy = .default,
+        circuitBreaker: RotationCircuitBreakerPolicy? = nil,
         envSyncTargets: [EnvSyncTarget] = []
     ) {
         self.slug = slug
@@ -483,6 +538,7 @@ public struct CreatePoolInput: Equatable, Sendable {
         self.note = note
         self.accessPolicy = accessPolicy
         self.cooldownPolicy = cooldownPolicy
+        self.circuitBreaker = circuitBreaker
         self.envSyncTargets = envSyncTargets
     }
 }
@@ -493,6 +549,7 @@ public struct UpdatePoolInput: Equatable, Sendable {
     public let note: String
     public let accessPolicy: MCPAccessPolicy
     public let cooldownPolicy: CooldownPolicy
+    public let circuitBreaker: RotationCircuitBreakerPolicy?
     public let envSyncTargets: [EnvSyncTarget]
 
     public init(
@@ -501,6 +558,7 @@ public struct UpdatePoolInput: Equatable, Sendable {
         note: String = "",
         accessPolicy: MCPAccessPolicy,
         cooldownPolicy: CooldownPolicy,
+        circuitBreaker: RotationCircuitBreakerPolicy? = nil,
         envSyncTargets: [EnvSyncTarget]
     ) {
         self.slug = slug
@@ -508,6 +566,7 @@ public struct UpdatePoolInput: Equatable, Sendable {
         self.note = note
         self.accessPolicy = accessPolicy
         self.cooldownPolicy = cooldownPolicy
+        self.circuitBreaker = circuitBreaker
         self.envSyncTargets = envSyncTargets
     }
 }
@@ -722,4 +781,28 @@ public enum ApprovalPromptEvent: Equatable, Sendable {
     case promptStarted(PendingApprovalNotice)
     case promptFinished(id: UUID)
     case sessionsChanged([ActiveApprovalSession])
+}
+
+public enum BackupRestoreMode: String, Equatable, Hashable, Sendable, Codable, CaseIterable {
+    case merge = "merge"
+    case replaceAll = "replace_all"
+}
+
+public struct BackupImportReport: Equatable, Hashable, Sendable, Codable {
+    public let importedPoolCount: Int
+    public let importedKeyCount: Int
+    public let skippedPoolSlugs: [PoolSlug]
+    public let skippedMissingSecretsCount: Int
+
+    public init(
+        importedPoolCount: Int,
+        importedKeyCount: Int,
+        skippedPoolSlugs: [PoolSlug] = [],
+        skippedMissingSecretsCount: Int = 0
+    ) {
+        self.importedPoolCount = importedPoolCount
+        self.importedKeyCount = importedKeyCount
+        self.skippedPoolSlugs = skippedPoolSlugs
+        self.skippedMissingSecretsCount = skippedMissingSecretsCount
+    }
 }
