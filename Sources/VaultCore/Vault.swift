@@ -654,6 +654,38 @@ public actor Vault {
         return latestPool
     }
 
+    public func resetCircuitBreaker(poolID: PoolID) async throws(VaultError) -> SecretPool {
+        guard let poolIndex = pools.firstIndex(where: { $0.id == poolID }) else {
+            throw .poolIDNotFound(poolID)
+        }
+        let now = dependencies.clock.now()
+        let updatedPool = PoolStateMachine.resetCircuitBreaker(
+            in: pools[poolIndex],
+            at: now
+        )
+        if updatedPool != pools[poolIndex] {
+            var nextPools = pools
+            nextPools[poolIndex] = updatedPool
+            try dependencies.stateStore.save(nextPools)
+            pools = nextPools
+        }
+
+        await dependencies.auditLog.append(
+            AuditEvent(
+                timestamp: now,
+                caller: .humanApp,
+                poolID: poolID,
+                poolSlug: updatedPool.slug,
+                epoch: updatedPool.epoch,
+                action: .cooldownReset,
+                outcome: .succeeded,
+                detail: "circuit_breaker_reset"
+            )
+        )
+        broadcastSnapshot()
+        return updatedPool
+    }
+
     public func manualRotate(
         poolID: PoolID,
         targetKeyID: KeyID? = nil
@@ -1011,15 +1043,37 @@ public actor Vault {
         )
 
         let now = dependencies.clock.now()
-        let decision = try PoolStateMachine.reportQuotaExhausted(
-            pool: pools[postIndex],
-            reportedKeyID: keyID,
-            observedEpoch: observedEpoch,
-            retryAfter: retryAfter,
-            resetAt: resetAt,
-            reason: reason,
-            at: now
-        )
+        let decision: PoolStateMachine.RotationDecision
+        do {
+            decision = try PoolStateMachine.reportQuotaExhausted(
+                pool: pools[postIndex],
+                reportedKeyID: keyID,
+                observedEpoch: observedEpoch,
+                retryAfter: retryAfter,
+                resetAt: resetAt,
+                reason: reason,
+                at: now
+            )
+        } catch let error {
+            if case .rotationCircuitBreakerOpen(let trippedSlug, let retryAfterSeconds, let windowLimit) = error {
+                let currentPool = pools[postIndex]
+                await dependencies.auditLog.append(
+                    AuditEvent(
+                        timestamp: now,
+                        caller: caller,
+                        poolID: poolID,
+                        poolSlug: trippedSlug,
+                        keyID: keyID,
+                        keyFingerprint: capturedKeyHint,
+                        epoch: currentPool.epoch,
+                        action: .quotaCircuitBreakerTripped,
+                        outcome: .denied,
+                        detail: "limit=\(windowLimit),retry_after=\(retryAfterSeconds)s"
+                    )
+                )
+            }
+            throw error
+        }
 
         let poolsBeforeMutation = pools
         if decision.updatedPool != pools[postIndex] {

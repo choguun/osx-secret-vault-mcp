@@ -237,6 +237,7 @@ public struct EnvTargetsSectionView: View {
                         note: latest.note,
                         accessPolicy: latest.accessPolicy,
                         cooldownPolicy: latest.cooldownPolicy,
+                        circuitBreaker: latest.circuitBreaker,
                         envSyncTargets: updatedTargets
                     )
                 )
@@ -268,6 +269,7 @@ public struct EnvTargetsSectionView: View {
                         note: latest.note,
                         accessPolicy: latest.accessPolicy,
                         cooldownPolicy: latest.cooldownPolicy,
+                        circuitBreaker: latest.circuitBreaker,
                         envSyncTargets: remaining
                     )
                 )

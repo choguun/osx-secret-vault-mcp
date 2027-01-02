@@ -317,6 +317,10 @@ public final class VaultAppModel {
         PoolStateMachine.readiness(of: pool, at: displayNow)
     }
 
+    public func circuitBreakerStatus(for pool: SecretPool) -> CircuitBreakerStatus {
+        PoolStateMachine.circuitBreakerStatus(of: pool, at: displayNow)
+    }
+
     public func effectiveAvailability(of slot: KeySlot) -> KeyAvailability {
         PoolStateMachine.effectiveAvailability(of: slot, at: displayNow)
     }
@@ -661,8 +665,21 @@ public final class VaultAppModel {
         }
     }
 
+    private func hasAnyOpenCircuitBreaker(at now: Date) -> Bool {
+        snapshot.pools.contains { pool in
+            if case .open = PoolStateMachine.circuitBreakerStatus(of: pool, at: now) {
+                return true
+            }
+            return false
+        }
+    }
+
+    private func hasAnyActiveCountdown(at now: Date) -> Bool {
+        hasAnyCoolingDownSlot(at: now) || hasAnyOpenCircuitBreaker(at: now)
+    }
+
     private func reconcileCooldownTicker() {
-        let shouldRun = hasAnyCoolingDownSlot(at: displayNow)
+        let shouldRun = hasAnyActiveCountdown(at: displayNow)
         if !shouldRun {
             cooldownTickerGeneration &+= 1
             cooldownTickerTask?.cancel()
@@ -696,7 +713,7 @@ public final class VaultAppModel {
                     return
                 }
                 self.displayNow = self.clock()
-                if !self.hasAnyCoolingDownSlot(at: self.displayNow) {
+                if !self.hasAnyActiveCountdown(at: self.displayNow) {
                     return
                 }
             }
@@ -734,6 +751,8 @@ public final class VaultAppModel {
             return "All keys in '\(slug.rawValue)' are cooling down. Next recovery in \(remaining)."
         case .poolAllUnavailable(let slug):
             return "All keys in '\(slug.rawValue)' are disabled, exhausted, or missing from Keychain."
+        case .rotationCircuitBreakerOpen(let pool, let retryAfterSeconds, let windowLimit):
+            return "Rotation circuit breaker is open for '\(pool.rawValue)' (limit \(windowLimit)). Retry in \(formatDuration(retryAfterSeconds)) or reset the breaker."
         case .approvalDenied(let reason):
             switch reason {
             case .userRejected:
@@ -780,6 +799,8 @@ public final class VaultAppModel {
             return "Session duration must be between 1 minute and 24 hours."
         case .invalidCooldownPolicy(let detail):
             return "Invalid cooldown policy: \(detail)"
+        case .invalidCircuitBreakerPolicy(let detail):
+            return "Invalid circuit breaker policy: \(detail)"
         }
     }
 

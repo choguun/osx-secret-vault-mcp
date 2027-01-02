@@ -21,6 +21,10 @@ public struct PoolDetailView: View {
         model.readiness(for: pool)
     }
 
+    private var circuitBreakerStatus: CircuitBreakerStatus {
+        model.circuitBreakerStatus(for: pool)
+    }
+
     private var activeKeyID: KeyID? {
         model.activeSlotID(for: pool)
     }
@@ -169,6 +173,47 @@ public struct PoolDetailView: View {
                     StatusPill(
                         text: "Epoch #\(pool.epoch.rawValue)",
                         tint: .secondary
+                    )
+                    if case .closed(let recentCount, let limit, let windowSeconds) = circuitBreakerStatus {
+                        StatusPill(
+                            text: "Breaker \(recentCount)/\(limit) · \(VaultAppModel.formatDuration(windowSeconds))",
+                            tint: .secondary,
+                            systemImage: "bolt.shield"
+                        )
+                    }
+                }
+
+                if case .open(let retryAfterSeconds, let limit, let windowSeconds) = circuitBreakerStatus {
+                    HStack(spacing: 10) {
+                        StatusPill(
+                            text: "Breaker Open · \(VaultAppModel.formatDuration(retryAfterSeconds))",
+                            tint: .orange,
+                            systemImage: "exclamationmark.shield.fill"
+                        )
+                        Text("Agent auto-rotation paused after \(limit) rotations in \(VaultAppModel.formatDuration(windowSeconds)).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        Button {
+                            Task {
+                                await model.run { vault in
+                                    _ = try await vault.resetCircuitBreaker(poolID: pool.id)
+                                }
+                            }
+                        } label: {
+                            Label("Reset Breaker", systemImage: "arrow.counterclockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.isBusy)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
                     )
                 }
             }

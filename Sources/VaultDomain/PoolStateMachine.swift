@@ -92,6 +92,49 @@ public enum PoolStateMachine {
         return .allUnavailable
     }
 
+    public static func circuitBreakerStatus(
+        of pool: SecretPool,
+        at now: Date
+    ) -> CircuitBreakerStatus {
+        guard let breaker = pool.circuitBreaker else {
+            return .disabled
+        }
+        let pruned = prunedRotationTimestamps(
+            pool.recentRotationTimestamps,
+            windowSeconds: breaker.windowSeconds,
+            at: now
+        )
+        if pruned.count >= breaker.maxRotations {
+            let retryAfterSeconds = circuitBreakerRetryAfterSeconds(
+                prunedTimestamps: pruned,
+                policy: breaker,
+                at: now
+            )
+            return .open(
+                retryAfterSeconds: retryAfterSeconds,
+                limit: breaker.maxRotations,
+                windowSeconds: breaker.windowSeconds
+            )
+        }
+        return .closed(
+            recentCount: pruned.count,
+            limit: breaker.maxRotations,
+            windowSeconds: breaker.windowSeconds
+        )
+    }
+
+    public static func resetCircuitBreaker(
+        in pool: SecretPool,
+        at now: Date
+    ) -> SecretPool {
+        var working = pool
+        if !working.recentRotationTimestamps.isEmpty {
+            working.recentRotationTimestamps = []
+            working.updatedAt = now
+        }
+        return working
+    }
+
     public static func reportQuotaExhausted(
         pool: SecretPool,
         reportedKeyID: KeyID,
@@ -158,6 +201,27 @@ public enum PoolStateMachine {
                     at: now
                 )
             }
+        }
+
+        if let breaker = working.circuitBreaker {
+            let pruned = prunedRotationTimestamps(
+                working.recentRotationTimestamps,
+                windowSeconds: breaker.windowSeconds,
+                at: now
+            )
+            if pruned.count >= breaker.maxRotations {
+                let retryAfterSeconds = circuitBreakerRetryAfterSeconds(
+                    prunedTimestamps: pruned,
+                    policy: breaker,
+                    at: now
+                )
+                throw .rotationCircuitBreakerOpen(
+                    pool: working.slug,
+                    retryAfterSeconds: retryAfterSeconds,
+                    windowLimit: breaker.maxRotations
+                )
+            }
+            working.recentRotationTimestamps = pruned + [now]
         }
 
         var reportedSlot = working.slots[reportedIndex]
@@ -289,6 +353,8 @@ public enum PoolStateMachine {
             note: input.note,
             accessPolicy: input.accessPolicy,
             cooldownPolicy: input.cooldownPolicy,
+            circuitBreaker: input.circuitBreaker,
+            recentRotationTimestamps: [],
             envSyncTargets: input.envSyncTargets,
             slots: [],
             activeKeyID: nil,
@@ -332,6 +398,10 @@ public enum PoolStateMachine {
         updated.note = input.note
         updated.accessPolicy = input.accessPolicy
         updated.cooldownPolicy = input.cooldownPolicy
+        updated.circuitBreaker = input.circuitBreaker
+        if input.circuitBreaker == nil {
+            updated.recentRotationTimestamps = []
+        }
         updated.envSyncTargets = input.envSyncTargets
         updated.updatedAt = now
 
@@ -805,6 +875,28 @@ public enum PoolStateMachine {
 
     private static func saturatingIncrement(_ value: Int) -> Int {
         min(max(value, 0), Int.max - 1) + 1
+    }
+
+    private static func prunedRotationTimestamps(
+        _ timestamps: [Date],
+        windowSeconds: Int,
+        at now: Date
+    ) -> [Date] {
+        guard !timestamps.isEmpty else { return [] }
+        let windowStart = now.addingTimeInterval(-TimeInterval(windowSeconds))
+        return timestamps.filter { $0 > windowStart && $0 <= now }
+    }
+
+    private static func circuitBreakerRetryAfterSeconds(
+        prunedTimestamps: [Date],
+        policy: RotationCircuitBreakerPolicy,
+        at now: Date
+    ) -> Int {
+        let sorted = prunedTimestamps.sorted()
+        let thresholdIndex = max(0, sorted.count - policy.maxRotations)
+        let thresholdTimestamp = sorted[thresholdIndex]
+        let expiry = thresholdTimestamp.addingTimeInterval(TimeInterval(policy.windowSeconds))
+        return max(1, Int(ceil(expiry.timeIntervalSince(now))))
     }
 
     @discardableResult

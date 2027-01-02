@@ -17,6 +17,7 @@ public enum AuditAction: String, Equatable, Hashable, Sendable, Codable, CaseIte
     case quotaReportDeduplicated = "quota_report_deduplicated"
     case quotaReportStaleEpoch = "quota_report_stale_epoch"
     case quotaPoolExhausted = "quota_pool_exhausted"
+    case quotaCircuitBreakerTripped = "quota_circuit_breaker_tripped"
     case approvalGranted = "approval_granted"
     case approvalDenied = "approval_denied"
     case approvalSessionsRevoked = "approval_sessions_revoked"

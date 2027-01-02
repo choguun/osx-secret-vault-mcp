@@ -1457,4 +1457,65 @@ final class VaultActorTests: XCTestCase {
         XCTAssertEqual(revocationEvents.count, 1)
         XCTAssertEqual(revocationEvents.first?.detail, "session=\(sessionA.id.rawValue.uuidString)")
     }
+
+    func testVaultCircuitBreakerTripsAuditsAllowsManualRotateAndResets() async throws {
+        let harness = makeHarness()
+        let breaker = try RotationCircuitBreakerPolicy(maxRotations: 2, windowSeconds: 60)
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("breaker-vault"),
+                displayName: "Breaker Vault",
+                accessPolicy: .autoApprove,
+                circuitBreaker: breaker
+            )
+        )
+        let k1 = try await harness.vault.addKey(poolID: pool.id, label: "K1", secret: try SecretMaterial("sk-cb-1-111122223333"))
+        let k2 = try await harness.vault.addKey(poolID: pool.id, label: "K2", secret: try SecretMaterial("sk-cb-2-444455556666"))
+        let k3 = try await harness.vault.addKey(poolID: pool.id, label: "K3", secret: try SecretMaterial("sk-cb-3-777788889999"))
+        let k4 = try await harness.vault.addKey(poolID: pool.id, label: "K4", secret: try SecretMaterial("sk-cb-4-000011112222"))
+        let caller = CallerIdentity.mcpAgent(makePeer())
+
+        let r1 = try await harness.vault.reportQuotaExhausted(slug: pool.slug, keyID: k1.id, caller: caller)
+        guard case .rotated(_, let lease1) = r1, lease1.keyID == k2.id else {
+            return XCTFail("Expected rotation to k2")
+        }
+        harness.clock.advance(by: 5)
+        let r2 = try await harness.vault.reportQuotaExhausted(slug: pool.slug, keyID: k2.id, caller: caller)
+        guard case .rotated(_, let lease2) = r2, lease2.keyID == k3.id else {
+            return XCTFail("Expected rotation to k3")
+        }
+
+        harness.clock.advance(by: 5)
+        do {
+            _ = try await harness.vault.reportQuotaExhausted(slug: pool.slug, keyID: k3.id, caller: caller)
+            XCTFail("Expected rotationCircuitBreakerOpen")
+        } catch {
+            XCTAssertEqual(
+                error,
+                .rotationCircuitBreakerOpen(pool: pool.slug, retryAfterSeconds: 50, windowLimit: 2)
+            )
+        }
+
+        let snapAfterTrip = await harness.vault.snapshot()
+        let poolAfterTrip = try XCTUnwrap(snapAfterTrip.pool(id: pool.id))
+        XCTAssertEqual(poolAfterTrip.activeKeyID, k3.id)
+        XCTAssertEqual(poolAfterTrip.slots.first(where: { $0.id == k3.id })?.availability, .healthy)
+
+        let eventsAfterTrip = try await harness.vault.recentAuditEvents(limit: 5, poolID: pool.id)
+        XCTAssertEqual(eventsAfterTrip.first?.action, .quotaCircuitBreakerTripped)
+        XCTAssertEqual(eventsAfterTrip.first?.outcome, .denied)
+
+        let manualRotated = try await harness.vault.manualRotate(poolID: pool.id, targetKeyID: k4.id)
+        XCTAssertEqual(manualRotated.activeKeyID, k4.id)
+
+        let resetPool = try await harness.vault.resetCircuitBreaker(poolID: pool.id)
+        XCTAssertEqual(resetPool.recentRotationTimestamps, [])
+
+        let r3 = try await harness.vault.reportQuotaExhausted(slug: pool.slug, keyID: k4.id, caller: caller)
+        guard case .rotated(let prev, let lease3) = r3 else {
+            return XCTFail("Expected rotation after circuit breaker reset, got \(r3)")
+        }
+        XCTAssertEqual(prev, k4.id)
+        XCTAssertEqual(lease3.keyID, k3.id)
+    }
 }

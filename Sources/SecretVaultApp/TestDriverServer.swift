@@ -407,12 +407,39 @@ internal final class TestDriverServer: @unchecked Sendable {
                 return entry
             }
 
+            let breakerStatus = appModel.circuitBreakerStatus(for: pool)
+            let breakerPayload: [String: Any]
+            switch breakerStatus {
+            case .disabled:
+                breakerPayload = [
+                    "enabled": false,
+                    "status": "disabled",
+                ]
+            case .closed(let recentCount, let limit, let windowSeconds):
+                breakerPayload = [
+                    "enabled": true,
+                    "status": "closed",
+                    "recent_count": recentCount,
+                    "max_rotations": limit,
+                    "window_seconds": windowSeconds,
+                ]
+            case .open(let retryAfterSeconds, let limit, let windowSeconds):
+                breakerPayload = [
+                    "enabled": true,
+                    "status": "open",
+                    "retry_after_seconds": retryAfterSeconds,
+                    "max_rotations": limit,
+                    "window_seconds": windowSeconds,
+                ]
+            }
+
             return [
                 "id": pool.id.rawValue.uuidString,
                 "slug": pool.slug.rawValue,
                 "display_name": pool.displayName,
                 "access_policy": Self.policyTag(pool.accessPolicy),
                 "cooldown_base_seconds": pool.cooldownPolicy.baseSeconds,
+                "circuit_breaker": breakerPayload,
                 "epoch": pool.epoch.rawValue,
                 "readiness": readinessName,
                 "active_key_id": activeKeyID ?? NSNull(),
@@ -637,11 +664,21 @@ internal final class TestDriverServer: @unchecked Sendable {
             let slug: PoolSlug
             let policy: MCPAccessPolicy
             let cooldownPolicy: CooldownPolicy
+            let circuitBreaker: RotationCircuitBreakerPolicy?
             do {
                 slug = try PoolSlug(slugRaw)
                 policy = try Self.parsePolicy(policyRaw, sessionSeconds: sessionSeconds)
                 let duration = try CooldownDuration(seconds: cooldownSeconds)
                 cooldownPolicy = CooldownPolicy(baseCooldown: duration)
+                if let maxRotations = payload["circuit_breaker_max_rotations"] as? Int {
+                    let windowSeconds = (payload["circuit_breaker_window_seconds"] as? Int) ?? 60
+                    circuitBreaker = try RotationCircuitBreakerPolicy(
+                        maxRotations: maxRotations,
+                        windowSeconds: windowSeconds
+                    )
+                } else {
+                    circuitBreaker = nil
+                }
             } catch let error as ValidationError {
                 return ["ok": false, "error": VaultAppModel.formatValidationError(error)]
             } catch {
@@ -656,7 +693,8 @@ internal final class TestDriverServer: @unchecked Sendable {
                         displayName: displayName,
                         note: note,
                         accessPolicy: policy,
-                        cooldownPolicy: cooldownPolicy
+                        cooldownPolicy: cooldownPolicy,
+                        circuitBreaker: circuitBreaker
                     )
                 )
             }
@@ -750,6 +788,7 @@ internal final class TestDriverServer: @unchecked Sendable {
                         note: latest.note,
                         accessPolicy: latest.accessPolicy,
                         cooldownPolicy: latest.cooldownPolicy,
+                        circuitBreaker: latest.circuitBreaker,
                         envSyncTargets: updatedTargets
                     )
                 )
@@ -845,6 +884,15 @@ internal final class TestDriverServer: @unchecked Sendable {
                 _ = try await vault.resetCooldown(poolID: pool.id, keyID: keyID)
             }
             return ok ? ["ok": true] : ["ok": false, "error": appModel.bannerError ?? "Reset cooldown failed"]
+
+        case "reset_circuit_breaker":
+            guard let pool = resolvePool(from: payload, slugKey: "pool_slug") else {
+                return ["ok": false, "error": "Pool not found"]
+            }
+            let ok = await appModel.run { vault in
+                _ = try await vault.resetCircuitBreaker(poolID: pool.id)
+            }
+            return ok ? ["ok": true] : ["ok": false, "error": appModel.bannerError ?? "Reset circuit breaker failed"]
 
         case "retry_env_sync":
             guard let pool = resolvePool(from: payload, slugKey: "pool_slug") else {
