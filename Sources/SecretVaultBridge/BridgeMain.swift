@@ -6,7 +6,7 @@ private struct BridgeOptions {
     var socketPath: String?
     var appBundlePath: String?
     var autoLaunch: Bool = true
-    var connectTimeoutSeconds: Double = 3.0
+    var connectTimeoutSeconds: Double = 10.0
 }
 
 private struct ByteBufferQueue {
@@ -53,6 +53,7 @@ private struct ByteBufferQueue {
 
 @main
 struct BridgeMain {
+    private static let version = "0.1.0"
     private static let maxSocketPathUTF8Bytes = 103
     private static let readChunkSize = 32 * 1024
     private static let maxQueuedBytes = 256 * 1024
@@ -64,6 +65,9 @@ struct BridgeMain {
         switch parseOptions(arguments: Array(CommandLine.arguments.dropFirst())) {
         case .success(let parsed):
             options = parsed
+        case .exitSuccess(let output):
+            print(output)
+            Foundation.exit(0)
         case .failure(let message):
             writeStderr(message)
             Foundation.exit(2)
@@ -91,6 +95,7 @@ struct BridgeMain {
 
     private enum ParseResult {
         case success(BridgeOptions)
+        case exitSuccess(String)
         case failure(String)
     }
 
@@ -99,6 +104,18 @@ struct BridgeMain {
         case failure(String)
     }
 
+    private static let usageText = """
+    Usage: secret-vault-mcp [options]
+
+    Options:
+      --socket <path>            Connect to a specific Unix domain socket
+      --app-bundle <path>        Path to SecretVault.app for auto-launch
+      --no-autolaunch            Do not launch SecretVault.app if not running
+      --connect-timeout <secs>   Auto-launch connect timeout in seconds (default: 10.0)
+      --version                  Print version and exit
+      -h, --help                 Show this help message and exit
+    """
+
     private static func parseOptions(arguments: [String]) -> ParseResult {
         var options = BridgeOptions()
         var index = 0
@@ -106,6 +123,12 @@ struct BridgeMain {
         while index < arguments.count {
             let arg = arguments[index]
             switch arg {
+            case "-h", "--help":
+                return .exitSuccess(usageText)
+
+            case "--version":
+                return .exitSuccess("secret-vault-mcp \(version)")
+
             case "--socket":
                 guard index + 1 < arguments.count else {
                     return .failure("Missing value for --socket")

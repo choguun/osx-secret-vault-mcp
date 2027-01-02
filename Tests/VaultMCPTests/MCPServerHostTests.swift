@@ -857,6 +857,240 @@ final class MCPServerHostTests: XCTestCase {
         await host.stop()
     }
 
+    func testPendingEnvSyncTargetEmitsPendingStatus() async throws {
+        let (dir, socketPath, service) = try makeIsolatedWorkspace()
+        let envPath = try AbsoluteFilePath(dir.appendingPathComponent("pending.env").path)
+        let vault = try await Vault.live(
+            appSupportDirectory: dir,
+            keychainService: service,
+            biometricEnabled: false
+        )
+        _ = try await vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("pending-env-pool"),
+                displayName: "Pending Env Pool",
+                accessPolicy: .autoApprove,
+                envSyncTargets: [
+                    EnvSyncTarget(
+                        filePath: envPath,
+                        variableName: try EnvVarName("PENDING_API_KEY"),
+                        format: .dotenv
+                    ),
+                ]
+            )
+        )
+
+        let host = MCPServerHost(vault: vault, socketPath: socketPath)
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let client = try UnixMCPTestClient(socketPath: socketPath.rawValue)
+        defer { client.close() }
+
+        let status = try client.callTool(
+            id: 1,
+            name: "get_pool_status",
+            arguments: ["pool": .string("pending-env-pool")]
+        )
+        XCTAssertFalse(status.isError)
+        let envSync = try XCTUnwrap(status.payload["env_sync"]?.arrayValue)
+        XCTAssertEqual(envSync.count, 1)
+        XCTAssertEqual(envSync[0].objectValue?["variable"], .string("PENDING_API_KEY"))
+        XCTAssertEqual(envSync[0].objectValue?["status"], .string("pending"))
+
+        await host.stop()
+    }
+
+    func testClientDisconnectDuringPendingApprovalCancelsHandlerPromptly() async throws {
+        actor ApprovalCancelProbe {
+            private var started = false
+            private var cancelled = false
+            private var startWaiters: [CheckedContinuation<Void, Never>] = []
+            private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func markStarted() {
+                started = true
+                let waiters = startWaiters
+                startWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+
+            func markCancelled() {
+                cancelled = true
+                let waiters = cancelWaiters
+                cancelWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { startWaiters.append($0) }
+            }
+
+            func waitUntilCancelled() async {
+                if cancelled { return }
+                await withCheckedContinuation { cancelWaiters.append($0) }
+            }
+
+            func wasCancelled() -> Bool { cancelled }
+        }
+
+        let probe = ApprovalCancelProbe()
+        let (dir, socketPath, service) = try makeIsolatedWorkspace()
+        let vault = try await Vault.live(
+            appSupportDirectory: dir,
+            keychainService: service,
+            approvalConfirmHandler: { _ in
+                await probe.markStarted()
+                return await withTaskCancellationHandler {
+                    do {
+                        try await Task.sleep(for: .seconds(30))
+                        return .approveOnce
+                    } catch {
+                        await probe.markCancelled()
+                        return .deny(.userRejected)
+                    }
+                } onCancel: {
+                    Task { await probe.markCancelled() }
+                }
+            },
+            biometricEnabled: false,
+            promptTimeout: .seconds(30)
+        )
+        let pool = try await vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("disconnect-cancel"),
+                displayName: "Disconnect Cancel",
+                accessPolicy: .requireApprovalEachTime
+            )
+        )
+        _ = try await vault.addKey(
+            poolID: pool.id,
+            label: "Primary",
+            secret: try SecretMaterial("sk-disconnect-111122223333")
+        )
+
+        let host = MCPServerHost(vault: vault, socketPath: socketPath)
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let client = try UnixMCPTestClient(socketPath: socketPath.rawValue)
+        try client.sendLine(
+            #"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_secret","arguments":{"pool":"disconnect-cancel"}}}"#
+        )
+
+        await probe.waitUntilStarted()
+        let start = ContinuousClock.now
+        client.close()
+        await probe.waitUntilCancelled()
+        let elapsed = ContinuousClock.now - start
+
+        let cancelled = await probe.wasCancelled()
+        XCTAssertTrue(cancelled)
+        XCTAssertLessThan(elapsed, .seconds(2))
+
+        await host.stop()
+    }
+
+    func testNotificationsCancelledCancelsPendingApprovalAndServesSubsequentPing() async throws {
+        actor ApprovalCancelProbe {
+            private var started = false
+            private var cancelled = false
+            private var startWaiters: [CheckedContinuation<Void, Never>] = []
+            private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func markStarted() {
+                started = true
+                let waiters = startWaiters
+                startWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+
+            func markCancelled() {
+                cancelled = true
+                let waiters = cancelWaiters
+                cancelWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { startWaiters.append($0) }
+            }
+
+            func waitUntilCancelled() async {
+                if cancelled { return }
+                await withCheckedContinuation { cancelWaiters.append($0) }
+            }
+
+            func wasCancelled() -> Bool { cancelled }
+        }
+
+        let probe = ApprovalCancelProbe()
+        let (dir, socketPath, service) = try makeIsolatedWorkspace()
+        let vault = try await Vault.live(
+            appSupportDirectory: dir,
+            keychainService: service,
+            approvalConfirmHandler: { _ in
+                await probe.markStarted()
+                return await withTaskCancellationHandler {
+                    do {
+                        try await Task.sleep(for: .seconds(30))
+                        return .approveOnce
+                    } catch {
+                        await probe.markCancelled()
+                        return .deny(.userRejected)
+                    }
+                } onCancel: {
+                    Task { await probe.markCancelled() }
+                }
+            },
+            biometricEnabled: false,
+            promptTimeout: .seconds(30)
+        )
+        let pool = try await vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("notif-cancel"),
+                displayName: "Notification Cancel",
+                accessPolicy: .requireApprovalEachTime
+            )
+        )
+        _ = try await vault.addKey(
+            poolID: pool.id,
+            label: "Primary",
+            secret: try SecretMaterial("sk-notif-cancel-111122223333")
+        )
+
+        let host = MCPServerHost(vault: vault, socketPath: socketPath)
+        try await host.start()
+        defer { Task { await host.stop() } }
+
+        let client = try UnixMCPTestClient(socketPath: socketPath.rawValue)
+        defer { client.close() }
+
+        try client.sendLine(
+            #"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"get_secret","arguments":{"pool":"notif-cancel"}}}"#
+        )
+        await probe.waitUntilStarted()
+
+        let start = ContinuousClock.now
+        try client.sendLine(
+            #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}}"#
+        )
+        await probe.waitUntilCancelled()
+        let elapsed = ContinuousClock.now - start
+
+        let cancelled = await probe.wasCancelled()
+        XCTAssertTrue(cancelled)
+        XCTAssertLessThan(elapsed, .seconds(2))
+
+        let pingResp = try client.roundTrip(#"{"jsonrpc":"2.0","id":43,"method":"ping"}"#)
+        XCTAssertEqual(pingResp["id"], .int(43))
+        XCTAssertEqual(pingResp["result"], .object([:]))
+
+        await host.stop()
+    }
+
     private static func bindRawUnixSocket(fd: Int32, path: String) throws {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -943,7 +1177,7 @@ private final class UnixMCPTestClient {
         close()
     }
 
-    func roundTrip(_ line: String) throws -> [String: JSONValue] {
+    func sendLine(_ line: String) throws {
         var bytes = Data(line.utf8)
         bytes.append(0x0A)
         var offset = 0
@@ -960,6 +1194,10 @@ private final class UnixMCPTestClient {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
         }
+    }
+
+    func roundTrip(_ line: String) throws -> [String: JSONValue] {
+        try sendLine(line)
 
         var chunk = [UInt8](repeating: 0, count: 8192)
         while true {
