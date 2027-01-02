@@ -1518,4 +1518,201 @@ final class VaultActorTests: XCTestCase {
         XCTAssertEqual(prev, k4.id)
         XCTAssertEqual(lease3.keyID, k3.id)
     }
+
+    func testReplaceKeySecretRollsBackKeychainOnStateSaveFailure() async throws {
+        let harness = makeHarness()
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("replace-rollback"),
+                displayName: "Replace Rollback",
+                accessPolicy: .autoApprove
+            )
+        )
+        let originalSecret = try SecretMaterial("sk-orig-111122223333")
+        let key = try await harness.vault.addKey(poolID: pool.id, label: "Primary", secret: originalSecret)
+
+        let replacementOne = try SecretMaterial("sk-new-999988887777")
+        harness.stateStore.failNextSave = true
+        do {
+            _ = try await harness.vault.replaceKeySecret(
+                poolID: pool.id,
+                keyID: key.id,
+                secret: replacementOne
+            )
+            XCTFail("Expected storageError when stateStore.save fails during replaceKeySecret")
+        } catch {
+            XCTAssertEqual(error, .storageError("injected state persistence failure"))
+        }
+
+        let restoredInKeychain = try harness.keychain.read(for: key.id)
+        XCTAssertEqual(restoredInKeychain.exposeUTF8(), originalSecret.exposeUTF8())
+        let slotAfterFail = await harness.vault.snapshot().pool(id: pool.id)?.slots.first(where: { $0.id == key.id })
+        XCTAssertEqual(slotAfterFail?.fingerprint, key.fingerprint)
+
+        let replacementTwo = try SecretMaterial("sk-new-when-missing-55556666")
+        harness.keychain.removeExternally(key.id)
+        harness.stateStore.failNextSave = true
+        do {
+            _ = try await harness.vault.replaceKeySecret(
+                poolID: pool.id,
+                keyID: key.id,
+                secret: replacementTwo
+            )
+            XCTFail("Expected storageError when stateStore.save fails replacing missing key")
+        } catch {
+            XCTAssertEqual(error, .storageError("injected state persistence failure"))
+        }
+        XCTAssertFalse(harness.keychain.contains(key.id))
+    }
+
+    func testAtomicJSONStateStoreWrites0600BackupContainingPreviousSnapshot() throws {
+        let statePath = try AbsoluteFilePath(tempDir.appendingPathComponent("vault-state.json").path)
+        let backupPath = try AbsoluteFilePath(statePath.rawValue + ".bak")
+        let store = AtomicJSONStateStore(filePath: statePath)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let pool1 = SecretPool(
+            slug: try PoolSlug("first-snap"),
+            displayName: "First Snapshot",
+            accessPolicy: .autoApprove,
+            createdAt: now,
+            updatedAt: now
+        )
+        try store.save([pool1])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath.rawValue))
+
+        let pool2 = SecretPool(
+            slug: try PoolSlug("second-snap"),
+            displayName: "Second Snapshot",
+            accessPolicy: .autoApprove,
+            createdAt: now,
+            updatedAt: now
+        )
+        try store.save([pool1, pool2])
+
+        var st = stat()
+        XCTAssertEqual(lstat(backupPath.rawValue, &st), 0)
+        XCTAssertEqual(st.st_mode & S_IFMT, S_IFREG)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        let backupStore = AtomicJSONStateStore(filePath: backupPath)
+        let backedUpPools = try backupStore.load()
+        XCTAssertEqual(backedUpPools.map(\.slug), [pool1.slug])
+
+        let currentPools = try store.load()
+        XCTAssertEqual(currentPools.map(\.slug), [pool1.slug, pool2.slug])
+    }
+
+    func testVaultPathsCanonicalizesParentSymlinksWhileRefusingLeafSymlink() throws {
+        let uniqueName = "sv-paths-\(UUID().uuidString.lowercased().prefix(8))"
+        let tmpPath = URL(fileURLWithPath: "/tmp/\(uniqueName)/app", isDirectory: true)
+        let privateTmpPath = URL(fileURLWithPath: "/private/tmp/\(uniqueName)/app", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(atPath: "/private/tmp/\(uniqueName)")
+        }
+
+        let resolvedUnpreparedA = try VaultPaths.resolve(appSupportDirectory: tmpPath, prepareDirectories: false)
+        let resolvedUnpreparedB = try VaultPaths.resolve(appSupportDirectory: privateTmpPath, prepareDirectories: false)
+        XCTAssertEqual(resolvedUnpreparedA.appSupportDirectory.path, resolvedUnpreparedB.appSupportDirectory.path)
+        XCTAssertTrue(resolvedUnpreparedA.appSupportDirectory.path.hasPrefix("/private/tmp/"))
+
+        let resolvedPreparedA = try VaultPaths.resolve(appSupportDirectory: tmpPath, prepareDirectories: true)
+        let resolvedPreparedB = try VaultPaths.resolve(appSupportDirectory: privateTmpPath, prepareDirectories: true)
+        XCTAssertEqual(resolvedPreparedA.appSupportDirectory.path, resolvedPreparedB.appSupportDirectory.path)
+
+        let realParent = tempDir.appendingPathComponent("real-parent", isDirectory: true)
+        try FileManager.default.createDirectory(at: realParent, withIntermediateDirectories: true)
+        let symlinkParent = tempDir.appendingPathComponent("sym-parent")
+        XCTAssertEqual(symlink(realParent.path, symlinkParent.path), 0)
+
+        let viaSymlinkParent = try VaultPaths.resolve(
+            appSupportDirectory: symlinkParent.appendingPathComponent("vault-dir", isDirectory: true),
+            prepareDirectories: true
+        )
+        let viaRealParent = try VaultPaths.resolve(
+            appSupportDirectory: realParent.appendingPathComponent("vault-dir", isDirectory: true),
+            prepareDirectories: true
+        )
+        XCTAssertEqual(viaSymlinkParent.appSupportDirectory.path, viaRealParent.appSupportDirectory.path)
+
+        let decoyLeaf = tempDir.appendingPathComponent("decoy-leaf", isDirectory: true)
+        try FileManager.default.createDirectory(at: decoyLeaf, withIntermediateDirectories: true)
+        let symlinkLeaf = realParent.appendingPathComponent("leaf-symlink")
+        XCTAssertEqual(symlink(decoyLeaf.path, symlinkLeaf.path), 0)
+
+        XCTAssertThrowsError(
+            try VaultPaths.resolve(
+                appSupportDirectory: symlinkParent.appendingPathComponent("leaf-symlink", isDirectory: true),
+                prepareDirectories: true
+            )
+        ) { error in
+            guard case .storageError(let message) = error as? VaultError else {
+                XCTFail("Expected .storageError for leaf symlink, got \(error)")
+                return
+            }
+            XCTAssertTrue(message.contains("symlink"))
+        }
+    }
+
+    func testMakeScreenLockObserverInvokesOnLockCallbackAndRevokesSessions() async throws {
+        let clock = MutableClock()
+        let gate = LocalAuthApprovalGate(
+            clock: clock,
+            biometricEnabled: false,
+            confirmHandler: { _ in .approveForSession }
+        )
+        let harness = makeHarness(approvalGate: gate)
+        let pool = try await harness.vault.createPool(
+            CreatePoolInput(
+                slug: try PoolSlug("lock-cb-pool"),
+                displayName: "Lock Callback Pool",
+                accessPolicy: .requireApprovalPerSession(duration: .oneHour)
+            )
+        )
+        _ = try await harness.vault.addKey(
+            poolID: pool.id,
+            label: "Primary",
+            secret: try SecretMaterial("sk-lock-cb-111122223333")
+        )
+        _ = try await harness.vault.fetchActiveSecret(slug: pool.slug, caller: .mcpAgent(makePeer(pid: 808)))
+        let before = await harness.vault.activeApprovalSessions()
+        XCTAssertEqual(before.count, 1)
+
+        let lockRecorder = OperationRecorder()
+        let observer = harness.vault.makeScreenLockObserver(
+            observeDistributedScreenLock: false,
+            onLock: {
+                lockRecorder.record("onLock")
+            }
+        )
+        defer { observer.stop() }
+
+        observer.triggerLock()
+        XCTAssertEqual(lockRecorder.all(), ["onLock"])
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if await harness.vault.activeApprovalSessions().isEmpty {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let after = await harness.vault.activeApprovalSessions()
+        XCTAssertTrue(after.isEmpty)
+    }
+
+    func testDescribeKeychainStatusTranslatesCommonErrorsAndFallsBack() {
+        let locked = Vault.describeKeychainStatus(-25308)
+        XCTAssertTrue(locked.contains("Login Keychain is locked"))
+        XCTAssertTrue(locked.contains("Keychain Access"))
+
+        let canceled = Vault.describeKeychainStatus(-128)
+        XCTAssertTrue(canceled.lowercased().contains("canceled"))
+
+        let authFailed = Vault.describeKeychainStatus(-25293)
+        XCTAssertTrue(authFailed.lowercased().contains("authentication failed"))
+
+        let fallback = Vault.describeKeychainStatus(-25300)
+        XCTAssertTrue(fallback.contains("-25300"))
+    }
 }

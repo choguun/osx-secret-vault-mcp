@@ -36,8 +36,8 @@ public struct VaultPaths: Equatable, Hashable, Sendable {
         appSupportDirectory: URL? = nil,
         prepareDirectories: Bool = true
     ) throws(VaultError) -> VaultPaths {
-        let defaultDir = defaultAppSupportDirectory()
-        let resolvedAppSupport = (appSupportDirectory ?? defaultDir).standardizedFileURL
+        let defaultDir = canonicalizeParentPreservingLeaf(defaultAppSupportDirectory())
+        let resolvedAppSupport = canonicalizeParentPreservingLeaf(appSupportDirectory ?? defaultDir)
         let isCustomDirectory = appSupportDirectory != nil && resolvedAppSupport.path != defaultDir.path
         let runDirectory = resolvedAppSupport.appendingPathComponent("run", isDirectory: true)
 
@@ -174,6 +174,53 @@ public struct VaultPaths: Equatable, Hashable, Sendable {
                 throw .storageError("fchmod(0700) failed on \(path): \(String(cString: strerror(err))) (errno \(err))")
             }
         }
+    }
+
+    internal static func canonicalizeParentPreservingLeaf(_ url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        guard standardized.path != "/" else {
+            return standardized
+        }
+        let leaf = standardized.lastPathComponent
+        guard !leaf.isEmpty, leaf != "/" else {
+            return standardized
+        }
+        let parentPath = standardized.deletingLastPathComponent().path
+        let canonicalParent = canonicalPath(parentPath)
+        return URL(fileURLWithPath: canonicalParent, isDirectory: true)
+            .appendingPathComponent(leaf, isDirectory: true)
+    }
+
+    private static func canonicalPath(_ rawPath: String) -> String {
+        if let resolved = posixRealpath(rawPath) {
+            return resolved
+        }
+
+        if rawPath.hasPrefix("/") {
+            let rawComponents = rawPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            if rawComponents.count > 1 {
+                for prefixCount in stride(from: rawComponents.count - 1, through: 1, by: -1) {
+                    let candidate = "/" + rawComponents[0..<prefixCount].joined(separator: "/")
+                    if let resolvedAncestor = posixRealpath(candidate) {
+                        var result = URL(fileURLWithPath: resolvedAncestor, isDirectory: true)
+                        for component in rawComponents[prefixCount...] {
+                            result.appendPathComponent(component, isDirectory: true)
+                        }
+                        return result.path
+                    }
+                }
+            }
+        }
+
+        return URL(fileURLWithPath: rawPath).standardizedFileURL.path
+    }
+
+    private static func posixRealpath(_ path: String) -> String? {
+        guard let cResolved = realpath(path, nil) else {
+            return nil
+        }
+        defer { free(cResolved) }
+        return String(cString: cResolved)
     }
 
     private static func shortDeterministicHash(_ input: String) -> String {

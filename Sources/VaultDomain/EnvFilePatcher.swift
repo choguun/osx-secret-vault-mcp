@@ -67,19 +67,7 @@ public enum EnvFilePatcher {
     }
 
     private static func escapeDotenvDoubleQuoted(_ value: String) -> String {
-        var escaped = String()
-        escaped.reserveCapacity(value.utf8.count + 8)
-        for scalar in value.unicodeScalars {
-            switch scalar {
-            case "\\":
-                escaped.append("\\\\")
-            case "\"":
-                escaped.append("\\\"")
-            default:
-                escaped.unicodeScalars.append(scalar)
-            }
-        }
-        return escaped
+        escapeShellDoubleQuoted(value)
     }
 
     private static func escapeShellDoubleQuoted(_ value: String) -> String {
@@ -103,7 +91,7 @@ public enum EnvFilePatcher {
     }
 
     private static func matchesAssignment(line: String, variableName: String) -> Bool {
-        var slice = line[...]
+        var slice = line.drop(while: { $0 == " " || $0 == "\t" })
         if slice.hasPrefix("export") {
             let afterExport = slice.dropFirst(6)
             if let first = afterExport.first, first == " " || first == "\t" {

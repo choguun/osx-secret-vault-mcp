@@ -22,6 +22,10 @@ internal struct VaultDependencies: Sendable {
 public actor Vault {
     public static let defaultKeychainServiceName = "com.choguun.osx-secret-vault-mcp.key.v1"
 
+    public static func describeKeychainStatus(_ status: Int32) -> String {
+        LoginKeychainStore.describeStatus(status)
+    }
+
     private struct EnvTargetSignature: Equatable, Hashable, Sendable {
         let id: UUID
         let filePath: AbsoluteFilePath
@@ -156,12 +160,14 @@ public actor Vault {
 
     public nonisolated func makeScreenLockObserver(
         observeDistributedScreenLock: Bool = true,
-        distributedCenter: DistributedNotificationCenter = .default()
+        distributedCenter: DistributedNotificationCenter = .default(),
+        onLock: (@Sendable () -> Void)? = nil
     ) -> ScreenLockObserver {
         ScreenLockObserver(
             observeDistributedScreenLock: observeDistributedScreenLock,
             distributedCenter: distributedCenter
         ) { [self] in
+            onLock?()
             Task {
                 await self.revokeApprovalSessions(poolID: nil)
             }
@@ -427,6 +433,7 @@ public actor Vault {
 
         let now = dependencies.clock.now()
         let fingerprint = KeyFingerprint.derive(from: secret)
+        let priorSecret = try? dependencies.keychain.read(for: keyID)
         do {
             try dependencies.keychain.save(secret: secret, for: keyID, label: existingSlot.label)
         } catch {
@@ -445,17 +452,28 @@ public actor Vault {
             }
         }
 
-        let (updatedPool, activeKeyChanged) = try PoolStateMachine.replaceKeyFingerprint(
-            in: candidatePool,
-            keyID: keyID,
-            fingerprint: fingerprint,
-            resetAvailability: resetAvailability,
-            at: now
-        )
-        var nextPools = pools
-        nextPools[poolIndex] = updatedPool
-        try dependencies.stateStore.save(nextPools)
-        pools = nextPools
+        let updatedPool: SecretPool
+        let activeKeyChanged: Bool
+        do {
+            (updatedPool, activeKeyChanged) = try PoolStateMachine.replaceKeyFingerprint(
+                in: candidatePool,
+                keyID: keyID,
+                fingerprint: fingerprint,
+                resetAvailability: resetAvailability,
+                at: now
+            )
+            var nextPools = pools
+            nextPools[poolIndex] = updatedPool
+            try dependencies.stateStore.save(nextPools)
+            pools = nextPools
+        } catch {
+            if let priorSecret {
+                try? dependencies.keychain.save(secret: priorSecret, for: keyID, label: existingSlot.label)
+            } else {
+                try? dependencies.keychain.delete(for: keyID)
+            }
+            throw error
+        }
 
         if reconciliationReport.newlyMissingKeys.contains(keyID) {
             reconciliationReport = ReconciliationReport(

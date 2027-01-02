@@ -238,6 +238,7 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         private var continuation: CheckedContinuation<PromptOutcome, Never>?
         private var workerTask: Task<Void, Never>?
         private var timeoutTask: Task<Void, Never>?
+        private var waiters: Set<UUID> = []
 
         init(
             id: UUID,
@@ -414,8 +415,64 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
             cont?.resume(returning: newOutcome)
         }
 
+        func addWaiter() -> UUID {
+            let waiterID = UUID()
+            lock.lock()
+            waiters.insert(waiterID)
+            lock.unlock()
+            return waiterID
+        }
+
+        func removeWaiter(_ waiterID: UUID) {
+            let shouldCancel: Bool
+            lock.lock()
+            waiters.remove(waiterID)
+            shouldCancel = waiters.isEmpty && outcome == nil
+            lock.unlock()
+            if shouldCancel {
+                cancelSuperseded()
+            }
+        }
+
         func cancelSuperseded() {
             resolve(with: .denied(.userRejected))
+        }
+    }
+
+    private final class WaiterState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<ApprovalDecision, Never>?
+        private var resolvedDecision: ApprovalDecision?
+
+        func wait() async -> ApprovalDecision {
+            await withCheckedContinuation { continuation in
+                let existing: ApprovalDecision?
+                lock.lock()
+                if let resolved = resolvedDecision {
+                    existing = resolved
+                } else {
+                    self.continuation = continuation
+                    existing = nil
+                }
+                lock.unlock()
+                if let existing {
+                    continuation.resume(returning: existing)
+                }
+            }
+        }
+
+        func resolve(_ decision: ApprovalDecision) -> Bool {
+            lock.lock()
+            guard resolvedDecision == nil else {
+                lock.unlock()
+                return false
+            }
+            resolvedDecision = decision
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: decision)
+            return true
         }
     }
 
@@ -471,6 +528,9 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
         }
 
         while true {
+            if Task.isCancelled {
+                return .denied(.userRejected)
+            }
             let now = clock.now()
             pruneExpiredSessions(at: now)
 
@@ -498,7 +558,15 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
                inFlight.controller.canCoalesce,
                inFlight.controller.policy == request.policy,
                inFlight.controller.generation == generationSnapshot {
-                let coalescedDecision = await inFlight.decisionTask.value
+                let waiterID = inFlight.controller.addWaiter()
+                let coalescedDecision = await awaitDecision(
+                    controller: inFlight.controller,
+                    decisionTask: inFlight.decisionTask,
+                    waiterID: waiterID
+                )
+                if Task.isCancelled {
+                    return .denied(.userRejected)
+                }
                 if case .approvedByUser(session: nil) = coalescedDecision {
                     continue
                 }
@@ -548,6 +616,7 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
                 generation: generationSnapshot,
                 onEvent: eventHandler
             )
+            let waiterID = controller.addWaiter()
 
             let decisionTask = Task.detached(priority: .userInitiated) { [weak self] () -> ApprovalDecision in
                 let outcome = await controller.waitForOutcome()
@@ -578,7 +647,34 @@ internal actor LocalAuthApprovalGate: ApprovalGate {
                 confirmHandler: confirm
             )
 
-            return await decisionTask.value
+            return await awaitDecision(
+                controller: controller,
+                decisionTask: decisionTask,
+                waiterID: waiterID
+            )
+        }
+    }
+
+    private nonisolated func awaitDecision(
+        controller: PromptController,
+        decisionTask: Task<ApprovalDecision, Never>,
+        waiterID: UUID
+    ) async -> ApprovalDecision {
+        let waiter = WaiterState()
+        let bridgeTask = Task.detached(priority: .userInitiated) {
+            let decision = await decisionTask.value
+            _ = waiter.resolve(decision)
+        }
+        return await withTaskCancellationHandler {
+            let decision = await waiter.wait()
+            bridgeTask.cancel()
+            return decision
+        } onCancel: {
+            let didCancel = waiter.resolve(.denied(.userRejected))
+            bridgeTask.cancel()
+            if didCancel {
+                controller.removeWaiter(waiterID)
+            }
         }
     }
 

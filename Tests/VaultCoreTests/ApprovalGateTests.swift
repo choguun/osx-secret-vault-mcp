@@ -994,4 +994,154 @@ final class ApprovalGateTests: XCTestCase {
         XCTAssertEqual(resB, .denied(.userRejected))
         XCTAssertTrue(finishedTracker.isFinished(promptIDB))
     }
+
+    func testTaskCancellationCancelsConfirmHandlerAndPreservesCoalescedSibling() async throws {
+        actor CancellationProbe {
+            private var started = false
+            private var cancelled = false
+            private var startWaiters: [CheckedContinuation<Void, Never>] = []
+            private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func markStarted() {
+                started = true
+                let waiters = startWaiters
+                startWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+
+            func markCancelled() {
+                cancelled = true
+                let waiters = cancelWaiters
+                cancelWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { startWaiters.append($0) }
+            }
+
+            func waitUntilCancelled() async {
+                if cancelled { return }
+                await withCheckedContinuation { cancelWaiters.append($0) }
+            }
+
+            func wasCancelled() -> Bool { cancelled }
+        }
+
+        let singleProbe = CancellationProbe()
+        let finishedFlag = AtomicCounter()
+        let clock = TestClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let singleGate = LocalAuthApprovalGate(
+            clock: clock,
+            promptTimeout: .seconds(30),
+            biometricEnabled: false,
+            confirmHandler: { _ in
+                await singleProbe.markStarted()
+                return await withTaskCancellationHandler {
+                    do {
+                        try await Task.sleep(for: .seconds(30))
+                        return .approveOnce
+                    } catch {
+                        await singleProbe.markCancelled()
+                        return .deny(.userRejected)
+                    }
+                } onCancel: {
+                    Task { await singleProbe.markCancelled() }
+                }
+            },
+            onEvent: { event in
+                if case .promptFinished = event {
+                    _ = finishedFlag.increment()
+                }
+            }
+        )
+
+        let req = try makeRequest(policy: .requireApprovalEachTime, peer: makePeer(pid: 9101))
+        let task = Task { await singleGate.authorize(req) }
+        await singleProbe.waitUntilStarted()
+
+        let start = ContinuousClock.now
+        task.cancel()
+        let decision = await task.value
+        await singleProbe.waitUntilCancelled()
+        let elapsed = ContinuousClock.now - start
+
+        XCTAssertEqual(decision, .denied(.userRejected))
+        let singleCancelled = await singleProbe.wasCancelled()
+        XCTAssertTrue(singleCancelled)
+        XCTAssertLessThan(elapsed, .seconds(2))
+        XCTAssertEqual(finishedFlag.current, 1)
+
+        actor CoalesceGate {
+            private var started = false
+            private var cancelled = false
+            private var startWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseContinuation: CheckedContinuation<ApprovalConfirmationDecision, Never>?
+
+            func enter() async -> ApprovalConfirmationDecision {
+                started = true
+                let waiters = startWaiters
+                startWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+                return await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        releaseContinuation = continuation
+                    }
+                } onCancel: {
+                    Task { await self.recordCancel() }
+                }
+            }
+
+            private func recordCancel() {
+                cancelled = true
+                let cont = releaseContinuation
+                releaseContinuation = nil
+                cont?.resume(returning: .deny(.userRejected))
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { startWaiters.append($0) }
+            }
+
+            func approve() {
+                let cont = releaseContinuation
+                releaseContinuation = nil
+                cont?.resume(returning: .approveForSession)
+            }
+
+            func wasCancelled() -> Bool { cancelled }
+        }
+
+        let coalesceProbe = CoalesceGate()
+        let coalesceGate = LocalAuthApprovalGate(
+            clock: clock,
+            promptTimeout: .seconds(30),
+            biometricEnabled: false,
+            confirmHandler: { _ in await coalesceProbe.enter() }
+        )
+        let sessionReq = try makeRequest(
+            poolID: PoolID(),
+            policy: .requireApprovalPerSession(duration: .fifteenMinutes),
+            peer: makePeer(pid: 9102)
+        )
+        let t1 = Task { await coalesceGate.authorize(sessionReq) }
+        await coalesceProbe.waitUntilStarted()
+        let t2 = Task { await coalesceGate.authorize(sessionReq) }
+        try await Task.sleep(for: .milliseconds(40))
+
+        t1.cancel()
+        let d1 = await t1.value
+        XCTAssertEqual(d1, .denied(.userRejected))
+        let cancelledDuringSibling = await coalesceProbe.wasCancelled()
+        XCTAssertFalse(cancelledDuringSibling)
+
+        await coalesceProbe.approve()
+        let d2 = await t2.value
+        guard case .approvedByUser(let session) = d2, session != nil else {
+            XCTFail("Expected second coalesced waiter to succeed after first cancelled, got \(d2)")
+            return
+        }
+    }
 }
